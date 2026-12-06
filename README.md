@@ -1,6 +1,6 @@
 # Zatubaku · ザツバク
 
-雑学を、ばくばく。空に浮かぶ雑学を選び、マレーバクと一緒に集める日本語の知識共有サービスです。開発元は Batako Studio です。記事本文と操作要素は通常の HTML で構成し、Viwelta の要素選択や読み上げで検証できるようにしています。
+雑学を、バクバク。空に浮かぶ雑学を選び、マレーバクと一緒に集める日本語の知識共有サービスです。開発元は Batako Studio です。記事本文と操作要素は通常の HTML で構成し、Viwelta の要素選択や読み上げで検証できるようにしています。
 
 Viwelta を使うときは、覗き見から「記事ページで読む」を選んでください。記事ページでは本文を `#trivia-body` で選択できます。拡張のパネルと非表示機能がページに追加するスタイルを許可するため、CSP はインラインスタイルを許可しています。スクリプトは同一オリジンと Turnstile に制限しています。
 
@@ -14,7 +14,7 @@ npm run db:local
 npm run dev
 ```
 
-[http://localhost:5173](http://localhost:5173/) で、8件の出典付き雑学を使ったゲスト閲覧を試せます。雑学を覗く、食べる、履歴から空に戻す操作のほか、雲の停止、リスト表示、ダークモードを利用できます。ゲスト履歴は端末に保存されます。ログイン済みの場合は「お腹のなか」から、端末に残っている履歴を最大50件ずつ任意で取り込めます。
+[http://localhost:5173](http://localhost:5173/) で、8件の出典付き雑学を使ったゲスト閲覧を試せます。雲はそれぞれの方向と速さで夜空を通り過ぎます。雲を選ぶとバクが背中側から顔を出し、「ぱくっ」を押すと雲が霧散します。食べた雑学は「お腹のなか」から読み返したり、「空に浮かべる」で夜空へ送り出したりできます。端末で動きの軽減を選んでいる場合は、雲を移動させず時間で入れ替えます。ゲスト履歴は端末に保存されます。ログイン済みの場合は「お腹のなか」から、端末に残っている履歴を最大50件ずつ任意で取り込めます。
 
 ```sh
 npm run check
@@ -55,6 +55,6 @@ Cron は UTC 00:13、08:13、16:13 に起動します。管理画面から AI �
 2. 本番用の `APP_ORIGIN` を設定します。予定ドメインを使う場合は `https://zatubaku.batako.net` です。Google に同じオリジンの `/api/auth/callback/google` を登録し、Turnstile の許可ホスト名も一致させます。秘密値は `npx wrangler secret put <名前>` で登録します。開発用のクライアント情報と本番用の認証情報は分けてください。
 3. カスタムドメインを設定し、`npm run deploy` を実行します。Google の実アカウント、パスキーを使う各端末、Turnstile、管理者による申出確認、Viwelta の本番動作を確認してください。権利侵害の申出を確認する担当者・確認頻度と、アプリ内に掲載した規約・プライバシーポリシーの文面も公開前に確認します。
 
-Workers Free は1日10万件の Workers リクエスト、D1は1日500万行の読み取り・10万行の書き込み、Workers AIは1日1万 Neurons が無料枠です。静的アセットは直接配信し、公開APIは最大12件のカードを返します。APIはポーリングせず、公開経路は同じ公開条件を使用します。キャッシュは抑止し、覗き見のたびに詳細を再取得します。Workers のIP単位の制限は地域ごとの概算です。投稿・通報の件数上限は D1 が更新時に判定します。[Workers の料金](https://developers.cloudflare.com/workers/platform/pricing/) · [D1 の料金](https://developers.cloudflare.com/d1/platform/pricing/) · [Workers AI の料金](https://developers.cloudflare.com/workers-ai/platform/pricing/) · [Workers のレート制限](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) · [Turnstile のプラン](https://developers.cloudflare.com/turnstile/plans/)
+Workers Free は1日10万件の Workers リクエスト、D1は1日500万行の読み取り・10万行の書き込み、Workers AIは1日1万 Neurons が無料枠です。静的アセットは直接配信し、公開APIは最大12件のカードを返します。公開APIは雲の手持ちが少なくなったときにだけ次のページを取得します。公開経路は同じ公開条件を使用します。キャッシュは抑止し、覗き見のたびに詳細を再取得します。Workers のIP単位の制限は地域ごとの概算です。投稿・通報の件数上限は D1 が更新時に判定します。[Workers の料金](https://developers.cloudflare.com/workers/platform/pricing/) · [D1 の料金](https://developers.cloudflare.com/d1/platform/pricing/) · [Workers AI の料金](https://developers.cloudflare.com/workers-ai/platform/pricing/) · [Workers のレート制限](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) · [Turnstile のプラン](https://developers.cloudflare.com/turnstile/plans/)
 
-公開を想定したリポジトリです。秘密情報、本番データ、ログは追加しないでください。ライセンス、名称・ロゴの利用条件は今後決定します。
+公開を想定したリポジトリです。秘密情報、本番データ、ログは追加しないでください。環境変数のサンプルは秘密値を空欄にし、実際の値はローカルの `.dev.vars` と Cloudflare Secrets に保存します。GitHub Actions では Gitleaks で Git 履歴を検査し、検出内容をマスクします。CI の検査は push やプルリクエストの後に実行されます。ライセンス、名称・ロゴの利用条件は今後決定します。

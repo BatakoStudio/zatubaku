@@ -9,4 +9,13 @@ dist/
 *.db
 *.db-*
 *.log
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+service-account*.json
+*.dump
+*.sql.gz
+*.sql.bak
 .DS_Store

@@ -1,8 +1,8 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowLeft, Cloud, Cookie, ExternalLink, Fingerprint, Flag, History, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
+import { ArrowLeft, ArrowUpRight, ChevronRight, Cloud, ExternalLink, Fingerprint, Flag, History, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
 import { api, auth, type Config, type Viewer } from './client'
 import { avatarNames, categories, limits, reportReasons, type Card, type OwnPost, type Post } from './content'
-import { Category, Modal, Turnstile } from './ui'
+import { BiteIcon, Category, CloudShape, Modal, ReleasedCloud, Turnstile } from './ui'
 
 function Notice({ text }: { text: string }) {
   return text ? <p className="form-message" role="status">{text}</p> : null
@@ -41,6 +41,7 @@ export function Detail({ id, history, me, config, fullPage = false, onClose, onE
   const [reason, setReason] = useState('misinformation')
   const [token, setToken] = useState('')
   const [reset, setReset] = useState(0)
+  const [animation, setAnimation] = useState<'bite' | 'release'>()
   const action = useAction()
   useEffect(() => {
     let active = true
@@ -48,6 +49,13 @@ export function Detail({ id, history, me, config, fullPage = false, onClose, onE
       .catch((error: Error) => { if (active) setError(error.message) })
     return () => { active = false }
   }, [id])
+
+  useEffect(() => {
+    if (!animation) return
+    const delay = matchMedia('(prefers-reduced-motion: reduce)').matches ? 180 : animation === 'release' ? 1180 : 940
+    const timer = window.setTimeout(onClose, delay)
+    return () => window.clearTimeout(timer)
+  }, [animation, onClose])
 
   const title = post?.title ?? '雑学をのぞく'
   const content = <>
@@ -59,15 +67,26 @@ export function Detail({ id, history, me, config, fullPage = false, onClose, onE
       {post.tags.length > 0 && <p className="tags">{post.tags.map((tag, index) => <span key={index}>#{tag}</span>)}</p>}
       {post.source && <Source url={post.source} />}
       <div className="detail-actions">
-        <button className="button primary" disabled={action.busy} onClick={() =>
-          void action.run(() => history ? onUneat(post) : onEat(post))}>
-          {history ? <History size={17} /> : <Cookie size={17} />}{history ? '空に戻す' : 'たべる'}
+        <button className={history ? "button release-button" : "button bite-button"} disabled={action.busy || !!animation} onClick={() =>
+          void action.run(async () => {
+            if (history) {
+              await onUneat(post)
+              setAnimation('release')
+              return
+            }
+            await onEat(post)
+            if (fullPage) onClose()
+            else setAnimation('bite')
+          })}>
+          {history ? <ArrowUpRight size={20} aria-hidden /> : <BiteIcon />}{history ? '空に浮かべる' : 'ぱくっ'}
         </button>
-        <button className="button secondary" onClick={() => void action.run(async () => {
+      </div>
+      <div className="detail-links">
+        <button className="detail-link" onClick={() => void action.run(async () => {
           await navigator.clipboard.writeText(`${location.origin}/#post/${id}`)
-        }, '雑学へのリンクをコピーしました。')}><Share2 size={17} />共有</button>
-        {!fullPage && <a className="button control" href={`#post/${id}`}>記事ページで読む</a>}
-        {me && !reported && <button className="button control" onClick={() => setReporting(!reporting)} aria-expanded={reporting}><Flag size={16} />通報</button>}
+        }, '雑学へのリンクをコピーしました。')}><Share2 size={14} />共有</button>
+        {!fullPage && <a className="detail-link" href={`#post/${id}`}>記事ページで読む</a>}
+        {me && !reported && <button className="detail-link" onClick={() => setReporting(!reporting)} aria-expanded={reporting}><Flag size={14} />通報</button>}
       </div>
       {reporting && <form className="panel nested form" onSubmit={event => {
         event.preventDefault()
@@ -94,9 +113,12 @@ export function Detail({ id, history, me, config, fullPage = false, onClose, onE
   if (fullPage) return <section>
     <a href="#sky" className="button secondary"><ArrowLeft size={16} />雑学の空に戻る</a>
     <PageHeading icon={<Cloud size={26} />} title={title} />
-    <div className="panel">{content}</div>
+    <div className={animation === 'release' ? 'panel article-panel article-releasing' : 'panel article-panel'}>
+      <div className="article-content">{content}</div>
+      {animation === 'release' && <ReleasedCloud title={title} />}
+    </div>
   </section>
-  return <Modal title={title} onClose={onClose}>{content}</Modal>
+  return <Modal title={title} onClose={onClose} cloud peeker={!history} animation={animation}>{content}</Modal>
 }
 
 export function HistoryPanel({ me, guest, revision, onPeek, importGuest }: {
@@ -133,19 +155,26 @@ export function HistoryPanel({ me, guest, revision, onPeek, importGuest }: {
     return () => { active = false }
   }, [me?.id, guest, revision])
 
-  return <section>
-    <PageHeading icon={<History size={26} />} title="お腹のなか">バクが食べた雑学を、もう一度のぞいてみよう。</PageHeading>
-    <div className="panel history-summary"><img src="/baku.svg" alt="" width="106" height="76" />
-      <div><span>食べた雑学</span><strong>{total}<small> 件</small></strong></div>
-      {me && guest.length > 0 && <button className="button secondary" disabled={action.busy}
-        onClick={() => void action.run(importGuest, '端末の履歴を取り込みました。')}>端末の履歴を取り込む</button>}
+  return <section className="history-page">
+    <div className="history-heading">
+      <PageHeading icon={<History size={23} />} title="お腹のなか">バクが食べた雑学を、もう一度のぞいてみよう。</PageHeading>
+      <div className="history-summary">
+        <CloudShape variant={5} />
+        <span>食べた雑学</span>
+        <strong>{total}<small> 件</small></strong>
+      </div>
     </div>
+    {me && guest.length > 0 && <button className="button secondary" disabled={action.busy}
+      onClick={() => void action.run(importGuest, '端末の履歴を取り込みました。')}>端末の履歴を取り込む</button>}
     <Notice text={action.message || error} />
     {pending ? <p role="status">履歴を読み込んでいます…</p> : items.length > 0 ?
       <ul className="card-list">{items.map(post => <li key={post.id}>
-        <button className="panel row-card" onClick={() => onPeek(post.id)}><Category name={post.category} />{post.title}</button>
-      </li>)}</ul> : !error && <div className="panel blank"><Cloud size={28} /><p>いま読める雑学はありません。</p>
-        <a className="button secondary" href="#sky">雑学の空へ</a></div>}
+        <button className="panel row-card" onClick={() => onPeek(post.id)}>
+          <Cloud className="history-card-icon" size={22} aria-hidden />
+          <span className="history-card-title"><Category name={post.category} /><span>{post.title}</span></span>
+          <ChevronRight size={18} aria-hidden />
+        </button>
+      </li>)}</ul> : !error && <div className="panel blank"><Cloud size={28} /><p>いま読める雑学はありません。</p></div>}
     {next !== null && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
       const data = await fetchPage(next)
       setItems(previous => [...new Map([...previous, ...data.items].map(post => [post.id, post])).values()])

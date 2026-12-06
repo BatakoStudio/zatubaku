@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowRight, Cloud, Cookie, History, List, Moon, Pause, Play, Plus, Shuffle, Sparkles, Sun, UserRound } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Cloud, History, Plus, UserRound } from 'lucide-react'
 import { api, readGuestIds, saveGuestIds, type Config, type FeedResponse, type Viewer } from './client'
 import type { Card, Post } from './content'
-import { Category, Landscape } from './ui'
+import { CloudStream } from './cloud-stream'
+import { BellyContours, Landscape, StarField } from './ui'
 import { AccountPanel, AdminPanel, Detail, HistoryPanel, Policies, PostsPanel, RightsPanel } from './panels'
 
 const guestConfig: Config = { auth: false, google: false, turnstile: '' }
-const cloudCount = 5
 
 function currentRoute() {
   return location.hash.slice(1) || 'sky'
@@ -20,22 +20,13 @@ export function App() {
   const [eaten, setEaten] = useState<string[]>([])
   const [feed, setFeed] = useState<Card[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
-  const [position, setPosition] = useState(0)
   const [loading, setLoading] = useState(true)
   const [feedError, setFeedError] = useState('')
   const [notice, setNotice] = useState('')
-  const [eating, setEating] = useState(false)
-  const [paused, setPaused] = useState(() => matchMedia('(prefers-reduced-motion: reduce)').matches)
-  const [hovered, setHovered] = useState(false)
-  const [list, setList] = useState(false)
-  const [dark, setDark] = useState(() => {
-    try { return (localStorage.getItem('zatubaku-theme') ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')) === 'dark' }
-    catch { return false }
-  })
+  const [bite, setBite] = useState<number | null>(null)
   const [peek, setPeek] = useState<{ id: string; from: string }>()
   const request = useRef(0)
-  const eatingTimer = useRef<number>(undefined)
-  const skyRef = useRef<HTMLElement>(null)
+  const biteTimer = useRef<number>(undefined)
 
   useEffect(() => {
     const onHash = () => { setRoute(currentRoute()); setPeek(undefined) }
@@ -45,11 +36,9 @@ export function App() {
     return () => {
       window.removeEventListener('hashchange', onHash)
       window.removeEventListener('storage', onStorage)
-      clearTimeout(eatingTimer.current)
+      clearTimeout(biteTimer.current)
     }
   }, [])
-
-  useEffect(() => { document.documentElement.dataset.theme = dark ? 'dark' : 'light' }, [dark])
 
   const refreshMe = useCallback(async () => {
     const data = await api<{ user: Viewer | null }>('me')
@@ -63,6 +52,7 @@ export function App() {
 
   const loadFeed = useCallback(async (after?: string) => {
     const run = ++request.current
+    if (!after) { setFeed([]); setCursor(null) }
     setLoading(true)
     setFeedError('')
     const hidden = new Set(me ? eaten : guest)
@@ -75,14 +65,11 @@ export function App() {
         next = batch.cursor
         const items = batch.items.filter(post => !hidden.has(post.id))
         if (items.length || !next) {
-          setFeed(items)
-          setPosition(0)
+          setFeed(previous => after ? [...new Map([...previous, ...items].map(item => [item.id, item])).values()] : items)
           setCursor(next)
           return
         }
       }
-      setFeed([])
-      setPosition(0)
       setCursor(next)
     } catch (error) {
       if (run === request.current) setFeedError((error as Error).message)
@@ -94,59 +81,52 @@ export function App() {
   const viewer = me === undefined ? undefined : me?.id ?? null
   const loadedFor = useRef<string | null | undefined>(undefined)
   useEffect(() => {
+    if (route !== 'sky') { loadedFor.current = undefined; return }
     if (viewer === undefined || loadedFor.current === viewer) return
     loadedFor.current = viewer
     void loadFeed()
-  }, [viewer, loadFeed])
+  }, [route, viewer, loadFeed])
 
-  const hidden = new Set(me ? eaten : guest)
-  const available = feed.filter(post => !hidden.has(post.id))
-  const offset = available.length ? position % available.length : 0
-  const clouds = available.slice(offset).concat(available.slice(0, offset)).slice(0, list ? 12 : cloudCount)
-  const frozen = paused || hovered || Boolean(peek) || route !== 'sky'
-
-  useEffect(() => {
-    if (frozen || list || available.length <= cloudCount) return
-    const timer = window.setTimeout(() => setPosition(previous => previous + 1), 19_000)
-    return () => clearTimeout(timer)
-  }, [available.length, frozen, list, position])
-
-  function toggleTheme() {
-    setDark(!dark)
-    try { localStorage.setItem('zatubaku-theme', dark ? 'light' : 'dark') } catch { /* Storage may be blocked. */ }
-  }
+  const excluded = me ? eaten : guest
+  const hidden = useMemo(() => new Set(excluded), [excluded])
+  const available = useMemo(() => feed.filter(card => !hidden.has(card.id)), [feed, hidden])
+  const loadNext = useCallback(() => {
+    if (cursor && !loading && !feedError) void loadFeed(cursor)
+  }, [cursor, loading, feedError, loadFeed])
 
   function updateGuest(ids: string[]) {
     setGuest(ids)
-    try { saveGuestIds(ids) } catch { setNotice('端末への保存ができなかったため、履歴はこの画面を閉じるまで保持されます。') }
+    try { saveGuestIds(ids); return true } catch {
+      setNotice('端末への保存ができなかったため、履歴はこの画面を閉じるまで保持されます。')
+      return false
+    }
   }
 
   async function eat(post: Post) {
-    setNotice('ひとくち、いただきました！')
+    let saved = true
     if (me) {
-      try {
-        await api(`history/${post.id}`, 'PUT')
-        setEaten(previous => [...previous, post.id])
-      } catch (error) { setNotice(''); throw error }
+      await api(`history/${post.id}`, 'PUT')
+      setEaten(previous => [...previous, post.id])
     } else {
       await api<Post>(`posts/${post.id}`)
-      updateGuest([...new Set([post.id, ...guest])])
+      saved = updateGuest([...new Set([post.id, ...guest])])
     }
-    setEating(true)
-    clearTimeout(eatingTimer.current)
-    eatingTimer.current = window.setTimeout(() => setEating(false), 1100)
-    closePeek()
+    if (saved) setNotice('ぱくっ！ 雑学がお腹のなかに入りました。')
+    if (!peek) {
+      setBite(previous => (previous ?? 0) + 1)
+      clearTimeout(biteTimer.current)
+      biteTimer.current = window.setTimeout(() => setBite(null), 1200)
+    }
   }
 
   async function uneat(post: Post) {
+    let saved = true
     if (me) {
       await api(`history/${post.id}`, 'DELETE')
       setEaten(previous => previous.filter(id => id !== post.id))
-    } else updateGuest(guest.filter(id => id !== post.id))
+    } else saved = updateGuest(guest.filter(id => id !== post.id))
     setFeed(previous => [post, ...previous.filter(item => item.id !== post.id)])
-    setPosition(0)
-    setNotice('雑学を空に戻しました。')
-    closePeek()
+    if (saved) setNotice('雑学が空に浮かびました。')
   }
 
   async function importGuest() {
@@ -165,6 +145,7 @@ export function App() {
 
   const articleId = route.startsWith('post/') ? route.slice(5) : undefined
   const atSky = route === 'sky'
+  const inBelly = route === 'history'
   const countLabel = !me && guest.length > 0 ? guest.length : null
   return <>
     <a className="skip" href="#main-content" onClick={event => {
@@ -184,9 +165,6 @@ export function App() {
           </a>
         </nav>
         <div className="header-actions">
-          <button className="icon-button theme-button" onClick={toggleTheme} aria-label={dark ? 'ライトモード' : 'ダークモード'}>
-            {dark ? <Sun size={19} /> : <Moon size={19} />}
-          </button>
           <a className="account-link" href="#account">
             {me ? <span className={`profile-avatar ${me.avatar}`}><img src="/baku.svg" alt="" width="23" height="16" /></span> : <UserRound size={17} />}
             <span>{me ? 'アカウント' : 'ログイン'}</span>
@@ -198,63 +176,37 @@ export function App() {
     <main id="main-content" tabIndex={-1}>
       {atSky ? <div className="home">
         <section className="intro">
-          <h1>雑学を、<span>ばくばく。</span></h1>
+          <h1>雑学を、<span>バクバク。</span></h1>
           <p>空に浮かぶ雑学をつかまえて、バクと一緒にひとくち。</p>
         </section>
-        <section ref={skyRef} aria-label="雑学の雲" className={`sky ${list ? 'sky-list' : ''} ${frozen ? 'frozen' : ''}`}
-          onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}
-          onFocusCapture={() => setHovered(true)} onBlurCapture={event => {
-            if (!event.currentTarget.contains(event.relatedTarget)) setHovered(false)
-          }}>
-          <Landscape eating={eating} />
-          <div className="sky-label"><span /> 雑学の空</div>
-          {!loading && clouds.length > 0 && <div className="clouds">
-            {clouds.map(post => <div className="cloud-position" key={post.id}>
-              <button className="trivia-cloud" aria-label={`${post.category}、${post.title}を覗く`}
-                onClick={() => setPeek({ id: post.id, from: 'sky' })}>
-                <Category name={post.category} />
-                <span className="cloud-title">{post.title}</span>
-              </button>
-            </div>)}
+        <section aria-label="雑学の雲" className="sky">
+          <Landscape bite={bite} />
+          <CloudStream key={viewer ?? 'guest'} cards={available}
+            nextPage={cursor && !loading && !feedError ? loadNext : undefined}
+            onPick={id => setPeek({ id, from: 'sky' })} />
+          {!available.length && <div className="sky-status" role="status">
+            <p>{loading || (cursor && !feedError) ? '雲を探しています…' : feedError || 'いま見つかる雲は、ぜんぶ食べました。'}</p>
+            {!loading && feedError && <button className="sky-retry" onClick={() => void loadFeed(cursor ?? undefined)}>もう一度試す</button>}
           </div>}
-          {(loading || feedError || clouds.length === 0) && <div className="sky-status" role="status">
-            <Cloud size={28} aria-hidden />
-            <strong>{loading ? '雲を探しています…' : feedError ||
-              (cursor ? '次の空に雑学があるかも。' : 'いま見つかる雑学は、ぜんぶ食べました！')}</strong>
-            {!loading && <button className="button secondary" onClick={() => void loadFeed(feedError ? undefined : cursor ?? undefined)}>
-              {feedError ? 'もう一度試す' : cursor ? '次の空へ' : '空を見にいく'}
-            </button>}
-          </div>}
-          <p className={`mascot-note ${eating ? 'eating-note' : ''}`}>{eating ? 'もぐもぐ！' : 'きみの「へぇ！」が、だいこうぶつ。'}</p>
         </section>
-        <div className="sky-controls">
-          <div className="sky-tools">
-            <button className="button control" aria-pressed={paused} onClick={() => setPaused(!paused)}>
-              {paused ? <Play size={16} /> : <Pause size={16} />}{paused ? '動きを再開' : '動きを止める'}
-            </button>
-            <button className="button control" aria-pressed={list} onClick={() => setList(!list)}>
-              {list ? <Cloud size={17} /> : <List size={17} />}{list ? '雲を表示' : 'リスト表示'}
-            </button>
-          </div>
-          <button className="button secondary" disabled={loading}
-            onClick={() => void loadFeed(cursor ?? undefined)}><Shuffle size={16} />雲を入れ替える</button>
+      </div> : <div className={inBelly ? 'inner-sky belly-sky' : 'inner-sky'} key={route}>
+        <StarField />
+        <div className={inBelly ? 'inner-page belly-chamber' : 'inner-page'}>
+          {inBelly && <BellyContours />}
+          {articleId !== undefined && <Detail key={articleId} id={articleId} fullPage
+            history={hidden.has(articleId)} me={me ?? null} config={config} onClose={closePeek} onEat={eat} onUneat={uneat} />}
+          {inBelly && <HistoryPanel me={me ?? null} guest={guest} revision={eaten.length} onPeek={id => setPeek({ id, from: 'history' })} importGuest={importGuest} />}
+          {route === 'account' && <AccountPanel me={me ?? null} config={config} refreshMe={refreshMe} />}
+          {route === 'mine' && (me ? <PostsPanel /> : <LoginLink />)}
+          {route === 'admin' && (me?.admin ? <AdminPanel /> : <LoginLink />)}
+          {route === 'rights' && <RightsPanel config={config} />}
+          {['terms', 'privacy', 'guidelines', 'ai'].includes(route) && <Policies page={route} />}
+          {articleId === undefined && !['history', 'account', 'mine', 'admin', 'rights', 'terms', 'privacy', 'guidelines', 'ai'].includes(route) &&
+            <section><h1>ページが見つかりません</h1><a className="button primary" href="#sky">雑学の空に戻る</a></section>}
         </div>
-        <div className="how-to" aria-label="遊び方">
-          <span><Cloud size={17} />雲をえらぶ</span><ArrowRight size={14} aria-hidden />
-          <span><Sparkles size={17} />雑学をのぞく</span><ArrowRight size={14} aria-hidden />
-          <span><Cookie size={17} />バクとたべる</span>
-        </div>
-      </div> : <div className="inner-page" key={route}>
-        {articleId !== undefined && <Detail key={articleId} id={articleId} fullPage
-          history={hidden.has(articleId)} me={me ?? null} config={config} onClose={closePeek} onEat={eat} onUneat={uneat} />}
-        {route === 'history' && <HistoryPanel me={me ?? null} guest={guest} revision={eaten.length} onPeek={id => setPeek({ id, from: 'history' })} importGuest={importGuest} />}
-        {route === 'account' && <AccountPanel me={me ?? null} config={config} refreshMe={refreshMe} />}
-        {route === 'mine' && (me ? <PostsPanel /> : <LoginLink />)}
-        {route === 'admin' && (me?.admin ? <AdminPanel /> : <LoginLink />)}
-        {route === 'rights' && <RightsPanel config={config} />}
-        {['terms', 'privacy', 'guidelines', 'ai'].includes(route) && <Policies page={route} />}
-        {articleId === undefined && !['history', 'account', 'mine', 'admin', 'rights', 'terms', 'privacy', 'guidelines', 'ai'].includes(route) &&
-          <section><h1>ページが見つかりません</h1><a className="button primary" href="#sky">雑学の空に戻る</a></section>}
+        {inBelly && <a href="#sky" className="belly-exterior" aria-label="お腹の外に出て雑学の空へ">
+          <span><Cloud size={18} aria-hidden />雑学の空へ</span>
+        </a>}
       </div>}
     </main>
 
