@@ -1,0 +1,138 @@
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
+
+const date = (name: string) => integer(name, { mode: 'timestamp_ms' })
+
+export const user = sqliteTable('user', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  email: text('email').notNull().unique(),
+  emailVerified: integer('email_verified', { mode: 'boolean' }).notNull(),
+  image: text('image'),
+  createdAt: date('created_at').notNull(),
+  updatedAt: date('updated_at').notNull(),
+})
+
+export const session = sqliteTable('session', {
+  id: text('id').primaryKey(),
+  token: text('token').notNull().unique(),
+  expiresAt: date('expires_at').notNull(),
+  createdAt: date('created_at').notNull(),
+  updatedAt: date('updated_at').notNull(),
+  ipAddress: text('ip_address'),
+  userAgent: text('user_agent'),
+  userId: text('user_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
+}, t => [index('session_user').on(t.userId)])
+
+export const account = sqliteTable('account', {
+  id: text('id').primaryKey(),
+  accountId: text('account_id').notNull(),
+  providerId: text('provider_id').notNull(),
+  userId: text('user_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
+  accessToken: text('access_token'),
+  refreshToken: text('refresh_token'),
+  idToken: text('id_token'),
+  accessTokenExpiresAt: date('access_token_expires_at'),
+  refreshTokenExpiresAt: date('refresh_token_expires_at'),
+  scope: text('scope'),
+  password: text('password'),
+  createdAt: date('created_at').notNull(),
+  updatedAt: date('updated_at').notNull(),
+}, t => [index('account_user').on(t.userId), uniqueIndex('account_provider_subject').on(t.providerId, t.accountId)])
+
+export const verification = sqliteTable('verification', {
+  id: text('id').primaryKey(),
+  identifier: text('identifier').notNull(),
+  value: text('value').notNull(),
+  expiresAt: date('expires_at').notNull(),
+  createdAt: date('created_at'),
+  updatedAt: date('updated_at'),
+}, t => [index('verification_identifier').on(t.identifier)])
+
+export const passkey = sqliteTable('passkey', {
+  id: text('id').primaryKey(),
+  name: text('name'),
+  publicKey: text('public_key').notNull(),
+  userId: text('user_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
+  credentialID: text('credential_id').notNull().unique(),
+  counter: integer('counter').notNull(),
+  deviceType: text('device_type').notNull(),
+  backedUp: integer('backed_up', { mode: 'boolean' }).notNull(),
+  transports: text('transports'),
+  createdAt: date('created_at'),
+  aaguid: text('aaguid'),
+}, t => [index('passkey_user').on(t.userId)])
+
+export const profiles = sqliteTable('profiles', {
+  userId: text('user_id').primaryKey().references(() => user.id, { onDelete: 'cascade' }),
+  avatar: text('avatar').notNull().default('mint'),
+  suspended: integer('suspended', { mode: 'boolean' }).notNull().default(false),
+})
+
+export const posts = sqliteTable('posts', {
+  id: text('id').primaryKey(),
+  authorId: text('author_id').references(() => user.id, { onDelete: 'set null' }),
+  kind: text('kind', { enum: ['official', 'member', 'ai'] }).notNull(),
+  status: text('status', { enum: ['draft', 'public', 'hidden', 'deleted'] }).notNull(),
+  title: text('title').notNull(),
+  body: text('body').notNull(),
+  category: text('category').notNull(),
+  tags: text('tags', { mode: 'json' }).$type<string[]>().notNull(),
+  source: text('source').notNull(),
+  fingerprint: text('fingerprint').notNull(),
+  hideAt: integer('hide_at'),
+  moderationReason: text('moderation_reason'),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+}, t => [
+  index('posts_feed').on(t.status, t.id, t.hideAt),
+  index('posts_author_created').on(t.authorId, t.createdAt),
+  index('posts_fingerprint').on(t.fingerprint),
+])
+
+export const eats = sqliteTable('eats', {
+  userId: text('user_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
+  postId: text('post_id').notNull().references(() => posts.id, { onDelete: 'cascade' }),
+  createdAt: integer('created_at').notNull(),
+}, t => [primaryKey({ columns: [t.userId, t.postId] }), index('eats_history').on(t.userId, t.createdAt)])
+
+export const reports = sqliteTable('reports', {
+  id: text('id').primaryKey(),
+  userId: text('user_id').references(() => user.id, { onDelete: 'set null' }),
+  postId: text('post_id').notNull().references(() => posts.id),
+  reason: text('reason').notNull(),
+  active: integer('active', { mode: 'boolean' }).notNull().default(true),
+  createdAt: integer('created_at').notNull(),
+}, t => [
+  uniqueIndex('reports_once').on(t.userId, t.postId),
+  index('reports_post_active').on(t.postId, t.active),
+  index('reports_user_created').on(t.userId, t.createdAt),
+  index('reports_created').on(t.createdAt),
+])
+
+export const rightsClaims = sqliteTable('rights_claims', {
+  id: text('id').primaryKey(),
+  postLink: text('post_link').notNull(),
+  email: text('email').notNull(),
+  details: text('details').notNull(),
+  createdAt: integer('created_at').notNull(),
+})
+
+export const settings = sqliteTable('settings', {
+  name: text('name').primaryKey(),
+  value: integer('value', { mode: 'boolean' }).notNull(),
+})
+
+export const audit = sqliteTable('audit', {
+  id: text('id').primaryKey(),
+  actorId: text('actor_id').references(() => user.id, { onDelete: 'set null' }),
+  action: text('action').notNull(),
+  target: text('target').notNull(),
+  createdAt: integer('created_at').notNull(),
+})
+
+export const aiRuns = sqliteTable('ai_runs', {
+  slot: integer('slot').primaryKey(),
+  source: text('source').notNull().unique(),
+})
+
+export const authSchema = { user, session, account, verification, passkey }

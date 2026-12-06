@@ -1,0 +1,404 @@
+import { Hono, type Context } from 'hono'
+import { HTTPException } from 'hono/http-exception'
+import { secureHeaders } from 'hono/secure-headers'
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, notExists, or, sql } from 'drizzle-orm'
+import { drizzle } from 'drizzle-orm/d1'
+import { z } from 'zod'
+import { avatarNames, categories, limits, reportReasons } from '../src/content'
+import { cardFields, publicFields, visible } from './access'
+import { authEnabled, createAuth, enabled, getOrigin, googleEnabled, type Bindings } from './auth'
+import { generateTrivia } from './generate'
+import { fingerprint } from './fingerprint'
+import { eats, posts, profiles, reports, rightsClaims } from './schema'
+
+type Identity = NonNullable<Awaited<ReturnType<NonNullable<ReturnType<typeof createAuth>>['api']['getSession']>>>['user']
+type App = { Bindings: Bindings }
+type RequestContext = Context<App>
+const app = new Hono<App>()
+const day = 86_400_000
+const idSchema = z.uuid()
+const originError = () => new HTTPException(403, { message: '操作元を確認できませんでした。' })
+const unavailable = () => new HTTPException(404, { message: '雑学が見つかりません。' })
+
+const httpsSource = z.url({ protocol: /^https$/ }).max(400).refine(value => {
+  const url = new URL(value)
+  return !url.username && !url.password
+})
+const postInput = z.object({
+  title: z.string().trim().min(1).max(limits.title),
+  body: z.string().trim().max(limits.body),
+  category: z.enum(categories),
+  tags: z.array(z.string().trim().min(1).max(20)).max(limits.tags),
+  source: z.string().trim().max(400),
+  status: z.enum(['public', 'draft']),
+}).refine(data => data.status === 'draft' || data.body.length > 0)
+  .refine(data => data.status === 'draft' && !data.source || httpsSource.safeParse(data.source).success,
+  '公開する雑学には HTTPS の情報源が必要です。')
+
+function db(c: RequestContext) {
+  return drizzle(c.env.DB)
+}
+
+function isAdmin(c: RequestContext, id: string) {
+  return Boolean(c.env.ADMIN_USER_IDS?.split(',').some(value => value.trim() === id))
+}
+
+async function identity(c: RequestContext, required: true): Promise<Identity>
+async function identity(c: RequestContext, required?: false): Promise<Identity | null>
+async function identity(c: RequestContext, required = false) {
+  const auth = c.req.header('Cookie') ? createAuth(c.env) : null
+  const session = auth ? await auth.api.getSession({ headers: c.req.raw.headers }) : null
+  if (session) {
+    const suspended = await c.env.DB.prepare('SELECT suspended FROM profiles WHERE user_id = ?')
+      .bind(session.user.id).first<number>('suspended')
+    if (!suspended) return session.user
+  }
+  if (required) throw new HTTPException(401, { message: 'ログインが必要です。' })
+  return null
+}
+
+async function requireAdmin(c: RequestContext) {
+  const user = await identity(c, true)
+  if (!isAdmin(c, user.id)) throw originError()
+  return user
+}
+
+async function input<T extends z.ZodType>(c: RequestContext, schema: T): Promise<z.output<T>> {
+  if (c.req.header('Content-Type')?.split(';')[0] !== 'application/json') {
+    throw new HTTPException(415, { message: 'JSON データが必要です。' })
+  }
+  const reader = c.req.raw.body?.getReader()
+  const decoder = new TextDecoder()
+  let raw = ''
+  let bytes = 0
+  while (reader) {
+    const { done, value } = await reader.read()
+    if (done) break
+    bytes += value.byteLength
+    if (bytes > 16_384) {
+      await reader.cancel()
+      throw new HTTPException(413, { message: '入力が長すぎます。' })
+    }
+    raw += decoder.decode(value, { stream: true })
+  }
+  let decoded: unknown
+  try { decoded = JSON.parse(raw + decoder.decode()) } catch { throw new HTTPException(400, { message: '入力を確認してください。' }) }
+  return parse(schema, decoded)
+}
+
+function parse<T extends z.ZodType>(schema: T, value: unknown): z.output<T> {
+  const result = schema.safeParse(value)
+  if (!result.success) throw new HTTPException(400, { message: '入力を確認してください。' })
+  return result.data
+}
+
+app.use('/api/*', secureHeaders())
+app.use('/api/*', async (c, next) => {
+  c.header('Cache-Control', 'no-store')
+  const method = c.req.method
+  const read = method === 'GET' || method === 'HEAD'
+  if (!read && c.req.header('Origin') !== getOrigin(c.env).origin) throw originError()
+  const key = c.req.header('CF-Connecting-IP') ?? 'local'
+  const limiter = read && !c.req.path.startsWith('/api/auth/') ? c.env.READ_LIMIT : c.env.WRITE_LIMIT
+  if (limiter && !(await limiter.limit({ key })).success) {
+    throw new HTTPException(429, { message: 'しばらく待ってからお試しください。' })
+  }
+  await next()
+})
+app.onError((error, c) => {
+  if (error instanceof HTTPException) return c.json({ error: error.message }, error.status)
+  let cause: Error = error
+  while (cause.cause instanceof Error && cause.cause !== cause) cause = cause.cause
+  if (cause.message.includes('post_daily_limit')) return c.json({ error: '本日の新規投稿上限に達しました。' }, 429)
+  if (cause.message.includes('report_daily_limit')) return c.json({ error: '本日の通報上限に達しました。' }, 429)
+  if (cause.message.includes('report_ineligible')) return c.json({ error: 'この雑学を通報できません。' }, 400)
+  if (cause.message.includes('blocked_repost')) return c.json({ error: '公開制限中の雑学は再投稿できません。' }, 409)
+  if (cause.message.includes('posts_disabled')) return c.json({ error: '現在、投稿を停止しています。' }, 403)
+  if (cause.message.includes('UNIQUE constraint failed: reports')) return c.json({ error: 'この雑学は通報済みです。' }, 409)
+  console.error('API request failed', error.name)
+  return c.json({ error: '処理できませんでした。時間をおいてお試しください。' }, 500)
+})
+
+app.get('/api/config', c => c.json({
+  auth: authEnabled(c.env),
+  google: authEnabled(c.env) && googleEnabled(c.env),
+  turnstile: c.env.TURNSTILE_SITE_KEY || '',
+}))
+
+// Keep the exposed authentication surface limited to the supported UI actions.
+const authGet = new Set(['callback/google', 'get-session', 'passkey/generate-register-options',
+  'passkey/generate-authenticate-options', 'passkey/list-user-passkeys', 'delete-user/callback'])
+const authPost = new Set(['sign-in/social', 'sign-out', 'delete-user', 'passkey/verify-registration',
+  'passkey/verify-authentication', 'passkey/delete-passkey', 'passkey/update-passkey'])
+
+app.on(['GET', 'POST'], ['/api/auth/*'], async c => {
+  const path = c.req.path.slice('/api/auth/'.length)
+  if (!(c.req.method === 'GET' ? authGet : authPost).has(path)) throw unavailable()
+  const auth = createAuth(c.env)
+  if (!auth) return c.json({ error: 'ログインは現在準備中です。' }, 503)
+  return auth.handler(c.req.raw)
+})
+
+app.get('/api/me', async c => {
+  const user = await identity(c)
+  if (!user) return c.json({ user: null })
+  const [profile] = await db(c).select({ avatar: profiles.avatar }).from(profiles).where(eq(profiles.userId, user.id))
+  return c.json({ user: { id: user.id, name: user.name, avatar: profile?.avatar ?? 'mint', admin: isAdmin(c, user.id) } })
+})
+
+app.patch('/api/me', async c => {
+  const user = await identity(c, true)
+  const data = await input(c, z.object({ name: z.string().trim().min(1).max(30), avatar: z.enum(avatarNames) }))
+  const now = Date.now()
+  await c.env.DB.batch([
+    c.env.DB.prepare('UPDATE user SET name = ?, updated_at = ? WHERE id = ?').bind(data.name, now, user.id),
+    c.env.DB.prepare('INSERT INTO profiles (user_id, avatar) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET avatar = excluded.avatar').bind(user.id, data.avatar),
+  ])
+  return c.json({ ok: true })
+})
+
+const feedCursor = z.object({ pivot: idSchema, after: idSchema, wrapped: z.boolean() })
+app.get('/api/feed', async c => {
+  const user = await identity(c)
+  const database = db(c)
+  const cursorText = c.req.query('cursor')
+  let cursor: z.infer<typeof feedCursor> | undefined
+  if (cursorText) {
+    try { cursor = feedCursor.parse(JSON.parse(cursorText)) } catch { throw new HTTPException(400, { message: '無効な表示位置です。' }) }
+  }
+  const pivot = cursor?.pivot ?? crypto.randomUUID()
+  const allowed = and(visible(), user ? notExists(database.select({ id: eats.postId })
+    .from(eats).where(and(eq(eats.userId, user.id), eq(eats.postId, posts.id)))) : undefined)
+  const batchSize = 12
+  const select = (wrapped: boolean, after: string | undefined, limit: number) =>
+    database.select(cardFields).from(posts).where(and(allowed, wrapped ? lt(posts.id, pivot) : gte(posts.id, pivot),
+      after ? gt(posts.id, after) : undefined)).orderBy(asc(posts.id)).limit(limit)
+  let wrapped = cursor?.wrapped ?? false
+  let rows = await select(wrapped, cursor?.after, batchSize + 1)
+  if (!wrapped && rows.length < batchSize + 1) {
+    wrapped = true
+    const lower = await select(true, undefined, batchSize + 1 - rows.length)
+    rows = rows.concat(lower)
+  }
+  const items = rows.slice(0, batchSize)
+  const last = items.at(-1)
+  return c.json({ items, cursor: rows.length > batchSize && last ?
+    JSON.stringify({ pivot, after: last.id, wrapped: wrapped && last.id < pivot }) : null })
+})
+
+app.get('/api/posts/:id', async c => {
+  const [item] = await db(c).select(publicFields).from(posts)
+    .where(and(eq(posts.id, parse(idSchema, c.req.param('id'))), visible()))
+  if (!item) throw unavailable()
+  return c.json(item)
+})
+
+app.post('/api/guest-history', async c => {
+  const { ids } = await input(c, z.object({ ids: z.array(idSchema).max(50) }))
+  if (!ids.length) return c.json({ items: [] })
+  const items = await db(c).select(cardFields).from(posts).where(and(inArray(posts.id, ids), visible()))
+  return c.json({ items })
+})
+
+const historyCursor = z.object({ at: z.number().int(), id: idSchema })
+app.get('/api/history', async c => {
+  const user = await identity(c, true)
+  const where = and(eq(eats.userId, user.id), visible())
+  const database = db(c)
+  const raw = c.req.query('cursor')
+  let cursor: z.infer<typeof historyCursor> | undefined
+  if (raw) {
+    try { cursor = historyCursor.parse(JSON.parse(raw)) } catch { throw new HTTPException(400, { message: '無効な表示位置です。' }) }
+  }
+  const [rows, [{ total }]] = await Promise.all([
+    database.select({ ...cardFields, eatenAt: eats.createdAt }).from(eats).innerJoin(posts, eq(posts.id, eats.postId))
+      .where(and(where, cursor ? or(lt(eats.createdAt, cursor.at), and(eq(eats.createdAt, cursor.at), gt(posts.id, cursor.id))) : undefined))
+      .orderBy(desc(eats.createdAt), asc(posts.id)).limit(21),
+    database.select({ total: sql<number>`count(*)` }).from(eats).innerJoin(posts, eq(posts.id, eats.postId)).where(where),
+  ])
+  const last = rows[19]
+  return c.json({ items: rows.slice(0, 20), total, cursor: rows.length > 20 ? JSON.stringify({ at: last.eatenAt, id: last.id }) : null })
+})
+
+app.put('/api/history/:id', async c => {
+  const user = await identity(c, true)
+  const id = parse(idSchema, c.req.param('id'))
+  const now = Date.now()
+  const result = await c.env.DB.prepare(
+    'INSERT OR IGNORE INTO eats (user_id, post_id, created_at) SELECT ?, id, ? FROM posts WHERE id = ? AND status = ? AND (hide_at IS NULL OR hide_at > ?)',
+  ).bind(user.id, now, id, 'public', now).run()
+  if (!result.meta.changes) {
+    const [post] = await db(c).select({ id: posts.id }).from(posts).where(and(eq(posts.id, id), visible()))
+    if (!post) throw unavailable()
+  }
+  return c.json({ ok: true })
+})
+
+app.delete('/api/history/:id', async c => {
+  const user = await identity(c, true)
+  await db(c).delete(eats).where(and(eq(eats.userId, user.id), eq(eats.postId, parse(idSchema, c.req.param('id')))))
+  return c.json({ ok: true })
+})
+
+app.post('/api/history/import', async c => {
+  const user = await identity(c, true)
+  const { ids } = await input(c, z.object({ ids: z.array(idSchema).min(1).max(50) }))
+  const now = Date.now()
+  await c.env.DB.prepare(
+    `INSERT OR IGNORE INTO eats (user_id, post_id, created_at)
+     SELECT ?, id, ? FROM posts WHERE status = 'public' AND (hide_at IS NULL OR hide_at > ?)
+     AND id IN (${ids.map(() => '?').join(',')})`,
+  ).bind(user.id, now, now, ...ids).run()
+  return c.json({ ok: true })
+})
+
+app.get('/api/mine', async c => {
+  const user = await identity(c, true)
+  const offset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('offset') || '0')
+  const rows = await db(c).select().from(posts).where(and(eq(posts.authorId, user.id), sql`${posts.status} != 'deleted'`))
+    .orderBy(desc(posts.createdAt), asc(posts.id)).limit(31).offset(offset)
+  return c.json({ items: rows.slice(0, 30), next: rows.length > 30 ? offset + 30 : null })
+})
+
+
+app.post('/api/mine', async c => {
+  const user = await identity(c, true)
+  if (!(await enabled(c.env, 'member_posts'))) throw originError()
+  const data = await input(c, postInput)
+  const now = Date.now()
+  const id = crypto.randomUUID()
+  await db(c).insert(posts).values({
+    ...data, id, kind: 'member', authorId: user.id, fingerprint: await fingerprint(data.title), createdAt: now, updatedAt: now,
+  })
+  return c.json({ id }, 201)
+})
+
+app.put('/api/mine/:id', async c => {
+  const user = await identity(c, true)
+  if (!(await enabled(c.env, 'member_posts'))) throw originError()
+  const id = parse(idSchema, c.req.param('id'))
+  const data = await input(c, postInput)
+  // Keep the reported text and fingerprint available for moderation.
+  const result = await db(c).update(posts).set({ ...data, fingerprint: await fingerprint(data.title), updatedAt: Date.now() })
+    .where(and(eq(posts.id, id), eq(posts.authorId, user.id), or(eq(posts.status, 'draft'), eq(posts.status, 'public')),
+      isNull(posts.hideAt)))
+  if (!result.meta.changes) throw new HTTPException(409, { message: '公開制限中、または編集できない雑学です。' })
+  return c.json({ ok: true })
+})
+
+app.delete('/api/mine/:id', async c => {
+  const user = await identity(c, true)
+  const id = parse(idSchema, c.req.param('id'))
+  await db(c).update(posts).set({ status: 'deleted', updatedAt: Date.now() }).where(and(eq(posts.id, id), eq(posts.authorId, user.id)))
+  return c.json({ ok: true })
+})
+
+app.post('/api/posts/:id/report', async c => {
+  const user = await identity(c, true)
+  if (Date.now() - user.createdAt.getTime() < limits.reportAgeHours * 3_600_000) {
+    throw new HTTPException(403, { message: '通報はアカウント登録から24時間後に利用できます。' })
+  }
+  const { reason, token } = await input(c, z.object({ reason: z.enum(reportReasons), token: z.string().max(2048) }))
+  await verifyTurnstile(c, token, 'report')
+  await db(c).insert(reports).values({ id: crypto.randomUUID(), userId: user.id,
+    postId: parse(idSchema, c.req.param('id')), reason, createdAt: Date.now() })
+  return c.json({ ok: true }, 201)
+})
+
+async function verifyTurnstile(c: RequestContext, token: string, action: string) {
+  if (!c.env.TURNSTILE_SECRET || !c.env.TURNSTILE_SITE_KEY) {
+    throw new HTTPException(503, { message: '確認機能は現在準備中です。' })
+  }
+  if (!token) throw new HTTPException(400, { message: '確認を完了してください。' })
+  const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+    method: 'POST',
+    body: new URLSearchParams({ secret: c.env.TURNSTILE_SECRET, response: token }),
+    signal: AbortSignal.timeout(5000),
+  })
+  const result = await response.json() as { success: boolean; hostname?: string; action?: string }
+  if (!response.ok || !result.success || result.hostname !== getOrigin(c.env).hostname || result.action !== action) throw originError()
+}
+
+app.post('/api/rights', async c => {
+  const data = await input(c, z.object({
+    postLink: z.url().max(400), email: z.email().max(254), details: z.string().trim().min(10).max(1500), token: z.string().max(2048),
+  }))
+  const link = new URL(data.postLink)
+  if (link.origin !== getOrigin(c.env).origin || link.username || link.password ||
+    !link.hash.startsWith('#post/') || !idSchema.safeParse(link.hash.slice(6)).success) {
+    throw new HTTPException(400, { message: '共有ボタンで取得できる雑学のURLを入力してください。' })
+  }
+  await verifyTurnstile(c, data.token, 'rights')
+  await db(c).insert(rightsClaims).values({ id: crypto.randomUUID(), postLink: data.postLink,
+    email: data.email, details: data.details, createdAt: Date.now() })
+  return c.json({ ok: true }, 201)
+})
+
+app.get('/api/admin', async c => {
+  await requireAdmin(c)
+  const offset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('offset') || '0')
+  const results = await c.env.DB.batch([
+    c.env.DB.prepare('SELECT id, title, body, source, kind, status, author_id, hide_at FROM posts ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
+    c.env.DB.prepare('SELECT id, post_id, reason, active, created_at FROM reports ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
+    c.env.DB.prepare('SELECT id, post_link, email, details, created_at FROM rights_claims ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
+    c.env.DB.prepare('SELECT name, value FROM settings'),
+  ])
+  const [allPosts, allReports, claims, settings] = results.map(result => result.results)
+  return c.json({ posts: allPosts.slice(0, 30), reports: allReports.slice(0, 30), claims: claims.slice(0, 30), settings,
+    next: Math.max(allPosts.length, allReports.length, claims.length) > 30 ? offset + 30 : null })
+})
+
+app.post('/api/admin', async c => {
+  const admin = await requireAdmin(c)
+  const data = await input(c, z.discriminatedUnion('action', [
+    z.object({ action: z.enum(['hide', 'publish', 'delete', 'dismiss', 'close_claim']), id: idSchema }),
+    z.object({ action: z.enum(['suspend', 'restore']), id: z.string().min(1).max(128) }),
+    z.object({ action: z.literal('switch'), id: z.enum(['member_posts', 'registrations', 'ai']), value: z.boolean() }),
+  ]))
+  const now = Date.now()
+  const prepare = (statement: string, ...values: unknown[]) => c.env.DB.prepare(statement).bind(...values)
+  let changes: D1PreparedStatement[]
+  switch (data.action) {
+    case 'hide':
+    case 'delete':
+      changes = [prepare('UPDATE posts SET status = ?, updated_at = ?, moderation_reason = ? WHERE id = ? AND status != ?',
+        data.action === 'hide' ? 'hidden' : 'deleted', now, '管理者による公開制限', data.id, 'deleted')]
+      break
+    case 'publish':
+      changes = [
+        prepare("UPDATE posts SET status = 'public', updated_at = ?, hide_at = NULL, moderation_reason = NULL WHERE id = ? AND status != 'deleted' AND source != '' AND body != '' AND (kind != 'member' OR author_id IS NOT NULL)", now, data.id),
+        prepare("UPDATE reports SET active = 0 WHERE post_id = ? AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND status = 'public' AND hide_at IS NULL)", data.id, data.id),
+      ]
+      break
+    case 'dismiss':
+      changes = [
+        prepare('UPDATE reports SET active = 0 WHERE id = ?', data.id),
+      ]
+      break
+    case 'close_claim':
+      changes = [prepare('DELETE FROM rights_claims WHERE id = ?', data.id)]
+      break
+    case 'suspend':
+    case 'restore':
+      if (isAdmin(c, data.id)) throw originError()
+      changes = [prepare('INSERT INTO profiles (user_id, suspended) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET suspended = excluded.suspended',
+        data.id, Number(data.action === 'suspend'))]
+      if (data.action === 'suspend') changes.push(prepare('DELETE FROM session WHERE user_id = ?', data.id))
+      break
+    case 'switch':
+      changes = [prepare('INSERT INTO settings (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value',
+        data.id, Number(data.value))]
+  }
+  await c.env.DB.batch([...changes, prepare('INSERT INTO audit VALUES (?, ?, ?, ?, ?)',
+    crypto.randomUUID(), admin.id, data.action === 'switch' ? `switch:${Number(data.value)}` : data.action, data.id, now)])
+  return c.json({ ok: true })
+})
+
+app.all('/api/*', c => c.json({ error: 'ページが見つかりません。' }, 404))
+
+export default {
+  fetch: app.fetch,
+  async scheduled(event: ScheduledController, env: Bindings) {
+    if (event.scheduledTime > Date.now() - day) await generateTrivia(env, event.scheduledTime)
+  },
+}
