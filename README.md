@@ -20,8 +20,11 @@ npm run dev
 npm run check
 npm run build
 npm test
+npm run test:worker
 npm audit --audit-level=moderate
 ```
+
+`npm run test:worker` は本番用にビルドした Worker を隔離したローカル環境で起動し、投稿・通報による公開制限・権利侵害の申出・管理者権限を確認します。D1 はテストごとに作成し、Turnstile の応答はテスト内で再現します。本番の認証情報や Cloudflare アカウントは不要です。
 
 変更するスキーマは `worker/schema.ts` にあります。`npm run db:generate` で Drizzle の差分を生成したあと、番号の重複を確認し、既存の手書きマイグレーションより後ろに来る名前に調整します。`migrations/0001_moderation.sql` に SQLite の公開制限・投稿制限のトリガー、`migrations/0002_seed.sql` に初期データがあります。適用済みのマイグレーションを変更すると既存のD1に反映されないため、運用開始後は新しい差分を追加します。
 

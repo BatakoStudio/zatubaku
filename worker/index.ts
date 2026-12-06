@@ -148,7 +148,7 @@ app.get('/api/me', async c => {
 
 app.patch('/api/me', async c => {
   const user = await identity(c, true)
-  const data = await input(c, z.object({ name: z.string().trim().min(1).max(30), avatar: z.enum(avatarNames) }))
+  const data = await input(c, z.object({ name: z.string().trim().min(1).max(30), avatar: z.enum(Object.keys(avatarNames)) }))
   const now = Date.now()
   await c.env.DB.batch([
     c.env.DB.prepare('UPDATE user SET name = ?, updated_at = ? WHERE id = ?').bind(data.name, now, user.id),
@@ -298,7 +298,7 @@ app.post('/api/posts/:id/report', async c => {
   if (Date.now() - user.createdAt.getTime() < limits.reportAgeHours * 3_600_000) {
     throw new HTTPException(403, { message: '通報はアカウント登録から24時間後に利用できます。' })
   }
-  const { reason, token } = await input(c, z.object({ reason: z.enum(reportReasons), token: z.string().max(2048) }))
+  const { reason, token } = await input(c, z.object({ reason: z.enum(Object.keys(reportReasons)), token: z.string().max(2048) }))
   await verifyTurnstile(c, token, 'report')
   await db(c).insert(reports).values({ id: crypto.randomUUID(), userId: user.id,
     postId: parse(idSchema, c.req.param('id')), reason, createdAt: Date.now() })

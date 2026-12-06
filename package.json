@@ -10,7 +10,8 @@
     "deploy": "npm run build && wrangler deploy",
     "db:local": "wrangler d1 migrations apply DB --local",
     "db:generate": "drizzle-kit generate",
-    "test": "node --test"
+    "test": "node --test test/*.test.mjs",
+    "test:worker": "npm run build && node --test test/worker.integration.mjs"
   },
   "engines": {
     "node": ">=22.16"
