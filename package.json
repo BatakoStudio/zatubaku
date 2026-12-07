@@ -14,8 +14,8 @@
     "db:migrate": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "db:migrate:remote:status": "wrangler d1 migrations list DB --remote",
-    "db:seed": "wrangler d1 execute DB --local --file=seeds/seed.sql",
-    "db:seed:remote": "wrangler d1 execute DB --remote --file=seeds/seed.sql"
+    "db:seed": "wrangler d1 execute DB --local --file=seeds/initial.sql",
+    "db:seed:remote": "wrangler d1 execute DB --remote --file=seeds/initial.sql"
   },
   "engines": {
     "node": ">=22.16"
