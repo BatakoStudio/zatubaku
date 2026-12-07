@@ -8,7 +8,13 @@ const hour = 60 * minute
 const grantDuration = 10 * minute
 const attemptLimit = 5
 const emailSendLimit = 5
-const ipSendLimit = 20
+const ipSendLimit = 10
+
+export function registrationMailLimit(env: Bindings) {
+  const value = env.REGISTRATION_MAIL_HOURLY_LIMIT ?? '100'
+  const limit = Number(value)
+  return /^\d+$/.test(value) && Number.isSafeInteger(limit) && limit > 0 ? limit : 0
+}
 
 function digest(env: Bindings, scope: string, ...values: string[]) {
   return createHmac('sha256', env.BETTER_AUTH_SECRET!)
@@ -20,18 +26,11 @@ function rateLimited() {
 }
 
 export async function sendRegistrationCode(env: Bindings, email: string, ip: string) {
-  if (!mailEnabled(env)) throw new HTTPException(503, { message: 'メールアドレスでの登録は現在準備中です。' })
+  const serviceLimit = registrationMailLimit(env)
+  if (!mailEnabled(env) || !serviceLimit) {
+    throw new HTTPException(503, { message: 'メールアドレスでの登録は現在準備中です。' })
+  }
   const now = Date.now()
-  const ipLimit = await env.DB.prepare(`
-    INSERT INTO registration_ip_limits (ip_hash, window_started_at, sends) VALUES (?1, ?2, 1)
-    ON CONFLICT (ip_hash) DO UPDATE SET
-      sends = CASE WHEN window_started_at <= ?3 THEN 1 ELSE sends + 1 END,
-      window_started_at = CASE WHEN window_started_at <= ?3 THEN ?2 ELSE window_started_at END
-    WHERE window_started_at <= ?3 OR sends < ?4
-    RETURNING sends
-  `).bind(digest(env, 'registration-ip', ip), now, now - hour, ipSendLimit).first()
-  if (!ipLimit) throw rateLimited()
-
   const previous = await env.DB.prepare('SELECT code_hash FROM registration_codes WHERE email = ?')
     .bind(email).first<string>('code_hash')
   let code: string
@@ -41,19 +40,35 @@ export async function sendRegistrationCode(env: Bindings, email: string, ip: str
     codeHash = digest(env, 'registration-code', email, code)
   } while (codeHash === previous)
 
-  const allowed = await env.DB.prepare(`
-    INSERT INTO registration_codes
-      (email, code_hash, sent_at, expires_at, window_started_at, sends, failures)
-    VALUES (?1, ?2, ?3, ?4, ?3, 1, 0)
-    ON CONFLICT (email) DO UPDATE SET
-      code_hash = excluded.code_hash, sent_at = excluded.sent_at, expires_at = excluded.expires_at,
-      sends = CASE WHEN window_started_at <= ?5 THEN 1 ELSE sends + 1 END,
-      failures = CASE WHEN window_started_at <= ?5 THEN 0 ELSE failures END,
-      window_started_at = CASE WHEN window_started_at <= ?5 THEN ?3 ELSE window_started_at END
-    WHERE sent_at <= ?6 AND (window_started_at <= ?5 OR (sends < ?7 AND failures < ?8))
-    RETURNING sent_at
-  `).bind(email, codeHash, now, now + 5 * minute, now - hour, now - minute, emailSendLimit, attemptLimit).first()
-  if (!allowed) throw rateLimited()
+  const reservation = crypto.randomUUID()
+  const emailHash = digest(env, 'registration-email', email)
+  const ipHash = digest(env, 'registration-ip', ip)
+  // D1 runs the batch in one transaction. Only a reservation within every
+  // limit can create a code or reach the mail provider.
+  const [allowed] = await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO registration_mail_sends (id, email_hash, ip_hash, sent_at)
+      SELECT ?1, ?2, ?3, ?4
+      WHERE (SELECT COUNT(*) FROM registration_mail_sends WHERE email_hash = ?2 AND sent_at > ?5) < ?6
+        AND (SELECT COUNT(*) FROM registration_mail_sends WHERE ip_hash = ?3 AND sent_at > ?5) < ?7
+        AND (SELECT COUNT(*) FROM registration_mail_sends WHERE sent_at > ?5) < ?8
+        AND NOT EXISTS (
+          SELECT 1 FROM registration_codes WHERE email = ?9 AND
+            (sent_at > ?10 OR (window_started_at > ?5 AND failures >= ?11))
+        )
+      RETURNING id
+    `).bind(reservation, emailHash, ipHash, now, now - hour, emailSendLimit, ipSendLimit, serviceLimit,
+      email, now - minute, attemptLimit),
+    env.DB.prepare(`
+      INSERT INTO registration_codes (email, code_hash, sent_at, expires_at, window_started_at, failures)
+      SELECT ?1, ?2, ?3, ?4, ?3, 0 WHERE EXISTS (SELECT 1 FROM registration_mail_sends WHERE id = ?6)
+      ON CONFLICT (email) DO UPDATE SET
+        code_hash = excluded.code_hash, sent_at = excluded.sent_at, expires_at = excluded.expires_at,
+        failures = CASE WHEN window_started_at <= ?5 THEN 0 ELSE failures END,
+        window_started_at = CASE WHEN window_started_at <= ?5 THEN ?3 ELSE window_started_at END
+    `).bind(email, codeHash, now, now + 5 * minute, now - hour, reservation),
+  ])
+  if (!allowed.results.length) throw rateLimited()
 
   try {
     await sendMail(env, {
@@ -122,8 +137,8 @@ export async function cleanRegistration(env: Bindings) {
       SELECT user_id FROM registration_grants WHERE expires_at <= ? AND completed_at IS NULL
     )`).bind(now),
     env.DB.prepare('DELETE FROM registration_grants WHERE expires_at <= ?').bind(now),
-    env.DB.prepare('DELETE FROM registration_codes WHERE window_started_at <= ? AND expires_at <= ?').bind(now - hour, now),
-    env.DB.prepare('DELETE FROM registration_ip_limits WHERE window_started_at <= ?').bind(now - hour),
+    env.DB.prepare('DELETE FROM registration_codes WHERE window_started_at <= ?1 AND sent_at <= ?1 AND expires_at <= ?2').bind(now - hour, now),
+    env.DB.prepare('DELETE FROM registration_mail_sends WHERE sent_at <= ?').bind(now - hour),
     env.DB.prepare('DELETE FROM verification WHERE expires_at <= ?').bind(now),
   ])
 }

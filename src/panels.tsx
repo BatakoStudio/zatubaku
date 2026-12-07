@@ -202,6 +202,8 @@ export function RegistrationPanel({ config, refreshMe }: { config: Config; refre
   const [email, setEmail] = useState('')
   const [code, setCode] = useState('')
   const [resendAt, setResendAt] = useState(0)
+  const [token, setToken] = useState('')
+  const [challenge, setChallenge] = useState(0)
 
   useEffect(() => {
     if (!resendAt) return
@@ -210,10 +212,16 @@ export function RegistrationPanel({ config, refreshMe }: { config: Config; refre
   }, [resendAt])
 
   async function sendCode() {
-    setResendAt(Date.now() + 60_000)
-    await api('registration/send', 'POST', { email })
-    setCode('')
-    setStage('code')
+    if (!token) return
+    setToken('')
+    try {
+      await api('registration/send', 'POST', { email, token })
+      setResendAt(Date.now() + 60_000)
+      setCode('')
+      setStage('code')
+    } finally {
+      setChallenge(value => value + 1)
+    }
   }
 
   function submit(event: FormEvent, work: () => Promise<void>) {
@@ -237,7 +245,8 @@ export function RegistrationPanel({ config, refreshMe }: { config: Config; refre
           <input type="email" autoComplete="email" maxLength={254} required value={email}
             onChange={event => setEmail(event.currentTarget.value)} />
         </label>
-        <button className="button primary" disabled={action.busy}>確認コードを送信</button>
+        <Turnstile key={challenge} siteKey={config.turnstile} action="registration_send" onToken={setToken} />
+        <button className="button primary" disabled={action.busy || !token}>確認コードを送信</button>
       </form>}
       {stage === 'code' && <>
         <form className="form" onSubmit={event => submit(event, async () => {
@@ -251,11 +260,12 @@ export function RegistrationPanel({ config, refreshMe }: { config: Config; refre
           </label>
           <button type="submit" className="button primary" disabled={action.busy}>確認する</button>
         </form>
-        <button type="button" className="button secondary" disabled={action.busy || resendAt > 0}
+        {!resendAt && <Turnstile key={challenge} siteKey={config.turnstile} action="registration_send" onToken={setToken} />}
+        <button type="button" className="button secondary" disabled={action.busy || resendAt > 0 || !token}
           onClick={() => void action.run(sendCode)}>確認コードを再送</button>
         {resendAt > 0 && <p className="fine">再送ボタンは送信から60秒後に使えます。</p>}
         <button type="button" className="button secondary" disabled={action.busy}
-          onClick={() => setStage('email')}>メールアドレスを変更</button>
+          onClick={() => { setToken(''); setStage('email') }}>メールアドレスを変更</button>
       </>}
       {stage === 'passkey' && <>
         <p>メールアドレスを確認しました。10分以内にパスキーを登録してください。</p>
@@ -566,7 +576,7 @@ const policyContent: Record<string, { title: string; sections: [string, string][
   privacy: { title: 'プライバシーポリシー', sections: [
     ['取得する情報', 'アカウント登録には認証済みのメールアドレスが必要です。Googleログインでは認証に必要な識別子も取得します。パスキーでは公開鍵などの認証情報を保存します。指紋や顔のデータは端末側で処理されます。'],
     ['利用目的', '認証、プロフィール、投稿と履歴、通報対応、不正利用防止に必要な情報を扱います。未ログイン時の食べた履歴と表示設定はブラウザーに保存します。'],
-    ['外部サービス', 'Cloudflareでサービスを配信し、権利侵害の申出と通報にTurnstileを利用します。Googleでログインする場合はGoogleの認証サービスを、メールアドレスで新規登録する場合は確認コードの送信にResendを利用します。'],
+    ['外部サービス', 'Cloudflareでサービスを配信し、メール登録時の確認コード送信、権利侵害の申出、通報にTurnstileを利用します。Googleでログインする場合はGoogleの認証サービスを、メールアドレスで新規登録する場合は確認コードの送信にResendを利用します。'],
     ['削除・保存', 'アカウント削除時は認証情報、プロフィール、食べた履歴を削除し、投稿本文を消去します。通報と運用記録は利用者への紐付けを解除できる形で保持します。権利侵害の申出と返信先は対応完了後に削除します。'],
   ] },
   guidelines: { title: '投稿ガイドライン', sections: [

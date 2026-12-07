@@ -86,7 +86,7 @@ test('the built Worker enforces access, moderation visibility, and contact form 
       vars: {
         APP_ORIGIN: origin, ADMIN_USER_IDS: 'staff-fixture', TURNSTILE_SITE_KEY: 'site-key-fixture',
         BETTER_AUTH_SECRET: secret, TURNSTILE_SECRET: 'turnstile-secret-fixture',
-        RESEND_API_KEY: 'resend-fixture', MAIL_FROM: 'sender@example.invalid', MAIL_REPLY_TO: 'reply@example.invalid',
+        REGISTRATION_MAIL_HOURLY_LIMIT: '40', RESEND_API_KEY: 'resend-fixture', MAIL_FROM: 'sender@example.invalid', MAIL_REPLY_TO: 'reply@example.invalid',
         GOOGLE_CLIENT_ID: 'oauth-fixture.apps.googleusercontent.com', GOOGLE_CLIENT_SECRET: 'oauth-secret-fixture',
       },
     },
@@ -247,7 +247,13 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     assert.equal(await DB.prepare("SELECT COUNT(*) AS n FROM account WHERE provider_id = 'google'").first('n'), 1)
   })
 
-  const send = (email, ip) => call('registration/send', { method: 'POST', body: { email }, ip })
+  function send(email, ip, token) {
+    if (token === undefined) {
+      token = crypto.randomUUID()
+      tokens.set(token, 'registration_send')
+    }
+    return call('registration/send', { method: 'POST', body: { email, token }, ip })
+  }
   const confirm = (email, code = codes.get(email)) => call('registration/verify', { method: 'POST', body: { email, code } })
   const options = cookie => call('auth/passkey/generate-register-options', { cookie })
   const verifyPasskey = (cookie, response, createSession = true) => call('auth/passkey/verify-registration', {
@@ -285,18 +291,59 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     assert.equal((await confirm(existing, zeroCode)).status, 400)
   })
 
-  await t.test('email and IP delivery quotas apply independently', async () => {
-    const email = 'email-limit@example.invalid'
-    assert.equal((await send(email, '192.0.2.10')).status, 200)
-    await DB.prepare('UPDATE registration_codes SET sends = 5, sent_at = ? WHERE email = ?')
+  await t.test('initial sends and resends require a valid single-use Turnstile token', async () => {
+    const email = 'turnstile-registration@example.invalid'
+    assert.equal((await send(email, undefined, '')).status, 400)
+    tokens.set('wrong-action', 'report')
+    assert.equal((await send(email, undefined, 'wrong-action')).status, 403)
+    assert.equal(codes.has(email), false)
+    tokens.set('initial-send', 'registration_send')
+    assert.equal((await send(email, undefined, 'initial-send')).status, 200)
+    const code = codes.get(email)
+    await DB.prepare('UPDATE registration_codes SET sent_at = ? WHERE email = ?')
       .bind(Date.now() - 61_000, email).run()
-    assert.equal((await send(email, '192.0.2.11')).status, 429)
+    assert.equal((await send(email, undefined, 'initial-send')).status, 403)
+    assert.equal(codes.get(email), code)
+    assert.equal((await send(email)).status, 200)
+    assert.notEqual(codes.get(email), code)
+  })
 
+  await t.test('rolling email, IP, and service quotas reject excess requests before Resend', async () => {
+    const now = Date.now()
+    const email = 'email-limit@example.invalid'
     const ip = '192.0.2.12'
-    const ipHash = createHmac('sha256', secret).update(JSON.stringify(['registration-ip', ip])).digest('hex')
-    await DB.prepare('INSERT INTO registration_ip_limits VALUES (?, ?, 20)').bind(ipHash, Date.now()).run()
-    assert.equal((await send('ip-limit@example.invalid', ip)).status, 429)
-    assert.equal((await send('ip-limit@example.invalid', '192.0.2.13')).status, 200)
+    const hash = (scope, value) => createHmac('sha256', secret).update(JSON.stringify([scope, value])).digest('hex')
+    const rows = Array.from({ length: 9 }, (_, i) =>
+      DB.prepare('INSERT INTO registration_mail_sends VALUES (?, ?, ?, ?)')
+        .bind('quota-fixture-' + i, i < 5 ? hash('registration-email', email) : 'other',
+          hash('registration-ip', ip), now - 61_000))
+    await DB.batch(rows)
+    assert.equal((await send(email, '192.0.2.11')).status, 429)
+    assert.equal(codes.has(email), false)
+    const ipTargets = ['ip-limit-a@example.invalid', 'ip-limit-b@example.invalid']
+    const ipResponses = await Promise.all(ipTargets.map(address => send(address, ip)))
+    assert.deepEqual(ipResponses.map(response => response.status).sort(), [200, 429])
+    assert.equal(ipTargets.filter(address => codes.has(address)).length, 1)
+
+    const same = 'concurrent-email@example.invalid'
+    const sameResponses = await Promise.all([send(same, '192.0.2.14'), send(same, '192.0.2.15')])
+    assert.deepEqual(sameResponses.map(response => response.status).sort(), [200, 429])
+
+    const count = await DB.prepare('SELECT COUNT(*) AS n FROM registration_mail_sends').first('n')
+    await DB.batch(Array.from({ length: 39 - count }, (_, i) =>
+      DB.prepare('INSERT INTO registration_mail_sends VALUES (?, ?, ?, ?)')
+        .bind('service-quota-' + i, 'other', 'other', now)))
+    const targets = ['global-limit-a@example.invalid', 'global-limit-b@example.invalid']
+    const results = await Promise.all(targets.map((address, i) => send(address, '192.0.2.' + (20 + i))))
+    assert.deepEqual(results.map(response => response.status).sort(), [200, 429])
+    assert.equal(targets.filter(address => codes.has(address)).length, 1)
+    await DB.prepare('DELETE FROM registration_mail_sends WHERE id LIKE ?').bind('service-quota-%').run()
+
+    await DB.prepare('UPDATE registration_mail_sends SET sent_at = ? WHERE id LIKE ?')
+      .bind(now - 3_601_000, 'quota-fixture-%').run()
+    assert.equal((await send(email, ip)).status, 200)
+    await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: new Date() })
+    assert.equal(await DB.prepare("SELECT COUNT(*) AS n FROM registration_mail_sends WHERE id LIKE 'quota-fixture-%'").first('n'), 0)
   })
 
   await t.test('passkey enrollment requires a live email grant and logs in only after successful WebAuthn verification', async () => {

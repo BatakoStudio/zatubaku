@@ -40,7 +40,8 @@ npm audit --audit-level=moderate
 | `RESEND_API_KEY` | Resendの送信キー。本番ではWorkers Secretsに登録 |
 | `MAIL_FROM` | Resendで確認済みの送信ドメインを使う送信元メールアドレス |
 | `MAIL_REPLY_TO` | 返信先メールアドレス |
-| `TURNSTILE_SITE_KEY`、`TURNSTILE_SECRET` | 通報と権利侵害の申出で使用するサイトキーと秘密鍵。ウィジェットでサービスのホスト名を許可 |
+| `REGISTRATION_MAIL_HOURLY_LIMIT` | 確認メールのサービス全体の直近1時間あたりの送信上限。既定値は100。0でメール登録の送信を停止 |
+| `TURNSTILE_SITE_KEY`、`TURNSTILE_SECRET` | 確認コードの初回送信・再送、通報、権利侵害の申出で使用するサイトキーと秘密鍵。ウィジェットでサービスのホスト名を許可 |
 | `ADMIN_USER_IDS` | 管理者の内部ユーザーIDをカンマ区切りで指定 |
 
 メールアドレスで新規登録する場合は、Resendで送信した6桁の確認コードで所有を確認し、パスキーを登録するとログインできます。確認コードの有効期限は5分、登録専用の有効期限は10分です。ログインにはGoogleまたは登録済みパスキーを使います。Google で初回ログインした後、アカウント画面からパスキーを登録できます。登録には最近のログインが必要です。Touch ID / Face ID の利用可否は端末と認証器によって異なります。アカウント間でのOAuth自動リンクは無効です。Googleとの連携に必要な認証後、OAuthトークンを永続化しません。初回の管理者IDは、管理者にする本人の Google ログイン後に D1 で本人の `user.id` を確認し、秘密値として設定します。

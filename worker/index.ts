@@ -9,7 +9,7 @@ import { cardFields, publicFields, visible } from './access'
 import { authEnabled, createAuth, enabled, getOrigin, googleEnabled, type Bindings } from './auth'
 import { generateTrivia } from './generate'
 import { mailEnabled } from './mail'
-import { cleanRegistration, registrationCookie, releaseRegistration, sendRegistrationCode, verifyRegistrationCode } from './registration'
+import { cleanRegistration, registrationCookie, registrationMailLimit, releaseRegistration, sendRegistrationCode, verifyRegistrationCode } from './registration'
 import { fingerprint } from './fingerprint'
 import { eats, posts, profiles, reports, rightsClaims } from './schema'
 
@@ -125,14 +125,16 @@ app.get('/api/config', async c => c.json({
   auth: authEnabled(c.env),
   google: authEnabled(c.env) && googleEnabled(c.env),
   turnstile: c.env.TURNSTILE_SITE_KEY || '',
-  emailRegistration: authEnabled(c.env) && mailEnabled(c.env) && await enabled(c.env, 'registrations'),
+  emailRegistration: authEnabled(c.env) && mailEnabled(c.env) && Boolean(registrationMailLimit(c.env))
+    && Boolean(c.env.TURNSTILE_SITE_KEY && c.env.TURNSTILE_SECRET) && await enabled(c.env, 'registrations'),
 }))
 
 const registrationEmail = z.string().trim().max(254).toLowerCase().pipe(z.email())
 
 app.post('/api/registration/send', async c => {
   if (!authEnabled(c.env) || !await enabled(c.env, 'registrations')) throw unavailable()
-  const { email } = await input(c, z.object({ email: registrationEmail }))
+  const { email, token } = await input(c, z.object({ email: registrationEmail, token: z.string().max(2048) }))
+  await verifyTurnstile(c, token, 'registration_send')
   await sendRegistrationCode(c.env, email, c.req.header('CF-Connecting-IP') ?? 'local')
   return c.json({ ok: true })
 })

@@ -19,6 +19,7 @@ export interface Bindings {
   RESEND_API_KEY?: string
   MAIL_FROM?: string
   MAIL_REPLY_TO?: string
+  REGISTRATION_MAIL_HOURLY_LIMIT?: string
   TURNSTILE_SECRET?: string
   TURNSTILE_SITE_KEY?: string
   ADMIN_USER_IDS?: string
