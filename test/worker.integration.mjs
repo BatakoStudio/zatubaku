@@ -1,13 +1,58 @@
 import assert from 'node:assert/strict'
-import { createHmac, randomBytes } from 'node:crypto'
+import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
+import { encodeCBOR } from '@levischuck/tiny-cbor'
 import { createTestHarness } from 'wrangler'
 
 const origin = 'http://localhost:5173'
 const turnstileURL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify'
+
+function cookies(response) {
+  return response.headers.getSetCookie().map(value => value.split(';')[0]).join('; ')
+}
+
+function testAuthenticator() {
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+  const jwk = publicKey.export({ format: 'jwk' })
+  const idBytes = randomBytes(32)
+  const id = idBytes.toString('base64url')
+  const rpHash = createHash('sha256').update('localhost').digest()
+  const coseKey = encodeCBOR(new Map([
+    [1, 2], [3, -7], [-1, 1],
+    [-2, Buffer.from(jwk.x, 'base64url')], [-3, Buffer.from(jwk.y, 'base64url')],
+  ]))
+  function clientData(type, challenge, clientOrigin) {
+    return Buffer.from(JSON.stringify({ type, challenge, origin: clientOrigin, crossOrigin: false }))
+  }
+  return {
+    registration(challenge, clientOrigin = origin) {
+      const data = clientData('webauthn.create', challenge, clientOrigin)
+      const authData = Buffer.concat([
+        rpHash, Buffer.from([0x45]), Buffer.alloc(4), Buffer.alloc(16),
+        Buffer.from([0, idBytes.length]), idBytes, coseKey,
+      ])
+      const attestation = encodeCBOR(new Map([['fmt', 'none'], ['attStmt', new Map()], ['authData', authData]]))
+      return {
+        id, rawId: id, type: 'public-key', clientExtensionResults: {},
+        response: { clientDataJSON: data.toString('base64url'),
+          attestationObject: Buffer.from(attestation).toString('base64url'), transports: ['internal'] },
+      }
+    },
+    authentication(challenge) {
+      const data = clientData('webauthn.get', challenge, origin)
+      const authData = Buffer.concat([rpHash, Buffer.from([0x05, 0, 0, 0, 1])])
+      const signature = sign('sha256', Buffer.concat([authData, createHash('sha256').update(data).digest()]), privateKey)
+      return {
+        id, rawId: id, type: 'public-key', clientExtensionResults: {},
+        response: { clientDataJSON: data.toString('base64url'), authenticatorData: authData.toString('base64url'),
+          signature: signature.toString('base64url') },
+      }
+    },
+  }
+}
 
 async function createLocalUser(db, secret, id) {
   const now = Date.now()
@@ -41,6 +86,7 @@ test('the built Worker enforces access, moderation visibility, and contact form 
       vars: {
         APP_ORIGIN: origin, ADMIN_USER_IDS: 'staff-fixture', TURNSTILE_SITE_KEY: 'site-key-fixture',
         BETTER_AUTH_SECRET: secret, TURNSTILE_SECRET: 'turnstile-secret-fixture',
+        RESEND_API_KEY: 'resend-fixture', MAIL_FROM: 'sender@example.invalid', MAIL_REPLY_TO: 'reply@example.invalid',
         GOOGLE_CLIENT_ID: 'oauth-fixture.apps.googleusercontent.com', GOOGLE_CLIENT_SECRET: 'oauth-secret-fixture',
       },
     },
@@ -52,8 +98,28 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   const originalFetch = globalThis.fetch
   const tokens = new Map([['report-fixture', 'report'], ['rights-fixture', 'rights']])
   const verified = []
+  const codes = new Map()
+  const googleProfiles = new Map()
   t.mock.method(globalThis, 'fetch', async (input, options) => {
     const url = input instanceof Request ? input.url : String(input)
+    if (url === 'https://api.resend.com/emails') {
+      const request = new Request(input, options)
+      assert.equal(request.headers.get('authorization'), 'Bearer resend-fixture')
+      const message = await request.json()
+      assert.equal(message.from, 'sender@example.invalid')
+      assert.equal(message.reply_to, 'reply@example.invalid')
+      if (message.to === 'mail-error@example.invalid') return new Response(null, { status: 500 })
+      codes.set(message.to, message.text.match(/\b[0-9]{6}\b/)[0])
+      return Response.json({ id: 'mail-fixture' })
+    }
+    if (url === 'https://oauth2.googleapis.com/token') {
+      const request = new Request(input, options)
+      const profile = googleProfiles.get(new URLSearchParams(await request.text()).get('code'))
+      if (!profile) return Response.json({ error: 'invalid_grant' }, { status: 400 })
+      const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url')
+      return Response.json({ access_token: 'google-token-fixture', token_type: 'Bearer',
+        id_token: [encode({ alg: 'RS256' }), encode(profile), 'fixture-signature'].join('.') })
+    }
     if (url !== turnstileURL) return originalFetch(input, options)
     const request = new Request(input, options)
     assert.equal(request.method, 'POST')
@@ -79,13 +145,14 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   const reader = await createLocalUser(DB, secret, 'reader-fixture')
   const staff = await createLocalUser(DB, secret, 'staff-fixture')
 
-  async function call(path, { method = 'GET', body, cookie, requestOrigin = origin } = {}) {
+  async function call(path, { method = 'GET', body, cookie, ip, requestOrigin = origin } = {}) {
     const headers = new Headers()
     if (method !== 'GET') headers.set('Origin', requestOrigin)
     if (cookie) headers.set('Cookie', cookie)
+    if (ip) headers.set('CF-Connecting-IP', ip)
     if (body !== undefined) headers.set('Content-Type', 'application/json')
     return worker.fetch(origin + '/api/' + path, {
-      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+      method, headers, redirect: 'manual', body: body === undefined ? undefined : JSON.stringify(body),
     })
   }
 
@@ -153,4 +220,176 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   const { claims, reports } = await admin.json()
   assert.equal(claims.length, 1)
   assert.equal(reports.find(report => report.post_id === id)?.reason, 'copyright')
+
+  await t.test('Google creates and signs into verified users and rejects unverified addresses and email-only linkage', async () => {
+    async function callback(profile) {
+      const code = crypto.randomUUID()
+      googleProfiles.set(code, profile)
+      const start = await call('auth/sign-in/social', { method: 'POST', body: {
+        provider: 'google', callbackURL: origin + '/#account', errorCallbackURL: origin + '/#account', disableRedirect: true,
+      } })
+      const state = new URL((await start.json()).url).searchParams.get('state')
+      return call('auth/callback/google?' + new URLSearchParams({ code, state }), { cookie: cookies(start) })
+    }
+    const googleUser = { sub: 'google-fixture', email: 'GOOGLE@example.invalid', email_verified: true }
+    const created = await callback(googleUser)
+    assert.equal(created.status, 302)
+    const profile = await (await call('auth/get-session', { cookie: cookies(created) })).json()
+    assert.equal(profile.user.email, 'google@example.invalid')
+    const returned = await callback(googleUser)
+    assert.equal((await (await call('auth/get-session', { cookie: cookies(returned) })).json()).user.id, profile.user.id)
+    const unverified = await callback({ ...googleUser, sub: 'unverified', email_verified: false })
+    assert.match(unverified.headers.get('location') ?? '', /error=/)
+    assert.doesNotMatch(cookies(unverified), /session_token=/)
+    const duplicate = await callback({ ...googleUser, sub: 'different-subject', email: 'reader-fixture@example.invalid' })
+    assert.match(duplicate.headers.get('location') ?? '', /error=/)
+    assert.doesNotMatch(cookies(duplicate), /session_token=/)
+    assert.equal(await DB.prepare("SELECT COUNT(*) AS n FROM account WHERE provider_id = 'google'").first('n'), 1)
+  })
+
+  const send = (email, ip) => call('registration/send', { method: 'POST', body: { email }, ip })
+  const confirm = (email, code = codes.get(email)) => call('registration/verify', { method: 'POST', body: { email, code } })
+  const options = cookie => call('auth/passkey/generate-register-options', { cookie })
+  const verifyPasskey = (cookie, response, createSession = true) => call('auth/passkey/verify-registration', {
+    cookie, method: 'POST', body: { response, createSession },
+  })
+
+  await t.test('email verification avoids enumeration, limits guesses and resends, and handles delivery failure', async () => {
+    assert.equal((await send('invalid')).status, 400)
+    assert.equal((await send('mail-error@example.invalid')).status, 502)
+    const email = 'candidate@example.invalid'
+    const existing = 'reader-fixture@example.invalid'
+    const [freshResponse, existingResponse] = await Promise.all([send(email), send(existing)])
+    assert.equal(freshResponse.status, 200)
+    assert.equal(existingResponse.status, 200)
+    assert.deepEqual(await freshResponse.json(), await existingResponse.json())
+    const code = codes.get(email)
+    assert.match(code, /^[0-9]{6}$/)
+    const persisted = await DB.prepare('SELECT code_hash FROM registration_codes WHERE email = ?').bind(email).first('code_hash')
+    assert.match(persisted, /^[0-9a-f]{64}$/)
+    assert.notEqual(persisted, code)
+    assert.equal((await send(email.toUpperCase())).status, 429)
+    const wrong = code === '000000' ? '000001' : '000000'
+    for (let attempt = 0; attempt < 4; attempt++) assert.equal((await confirm(email, wrong)).status, 400)
+    await DB.prepare('UPDATE registration_codes SET sent_at = ? WHERE email = ?').bind(Date.now() - 61_000, email).run()
+    assert.equal((await send(email)).status, 200)
+    assert.notEqual(codes.get(email), code)
+    assert.equal((await confirm(email, code)).status, 400)
+    assert.equal((await confirm(email)).status, 400)
+    const zeroCode = '012345'
+    const zeroHash = createHmac('sha256', secret).update(JSON.stringify(['registration-code', existing, zeroCode])).digest('hex')
+    await DB.prepare('UPDATE registration_codes SET code_hash = ? WHERE email = ?').bind(zeroHash, existing).run()
+    const confirmed = await confirm(existing, zeroCode)
+    assert.deepEqual(await confirmed.json(), { status: 'existing' })
+    assert.doesNotMatch(cookies(confirmed), /session_token=/)
+    assert.equal((await confirm(existing, zeroCode)).status, 400)
+  })
+
+  await t.test('email and IP delivery quotas apply independently', async () => {
+    const email = 'email-limit@example.invalid'
+    assert.equal((await send(email, '192.0.2.10')).status, 200)
+    await DB.prepare('UPDATE registration_codes SET sends = 5, sent_at = ? WHERE email = ?')
+      .bind(Date.now() - 61_000, email).run()
+    assert.equal((await send(email, '192.0.2.11')).status, 429)
+
+    const ip = '192.0.2.12'
+    const ipHash = createHmac('sha256', secret).update(JSON.stringify(['registration-ip', ip])).digest('hex')
+    await DB.prepare('INSERT INTO registration_ip_limits VALUES (?, ?, 20)').bind(ipHash, Date.now()).run()
+    assert.equal((await send('ip-limit@example.invalid', ip)).status, 429)
+    assert.equal((await send('ip-limit@example.invalid', '192.0.2.13')).status, 200)
+  })
+
+  await t.test('passkey enrollment requires a live email grant and logs in only after successful WebAuthn verification', async () => {
+    assert.equal((await options()).status, 401)
+    const email = 'passkey-fixture@example.invalid'
+    assert.equal((await send(email)).status, 200)
+    const confirmations = await Promise.all([confirm(email), confirm(email)])
+    assert.deepEqual(confirmations.map(response => response.status).sort(), [200, 400])
+    const confirmed = confirmations.find(response => response.ok)
+    assert.deepEqual(await confirmed.json(), { status: 'verified' })
+    const grant = cookies(confirmed)
+    assert.match(confirmed.headers.get('set-cookie'), /HttpOnly; SameSite=Strict/)
+    assert.equal(await DB.prepare('SELECT id FROM user WHERE email = ?').bind(email).first(), null)
+    assert.equal(await (await call('auth/get-session', { cookie: grant })).json(), null)
+    assert.equal((await confirm(email)).status, 400)
+
+    const authenticator = testAuthenticator()
+    const challenge = await options(grant)
+    assert.equal(challenge.status, 200)
+    const challengeValue = (await challenge.json()).challenge
+    const requestCookies = [grant, cookies(challenge)].join('; ')
+    const invalid = await verifyPasskey(requestCookies, authenticator.registration(challengeValue, 'https://invalid.example'))
+    assert.ok(invalid.status >= 400)
+    assert.equal(await DB.prepare('SELECT id FROM user WHERE email = ?').bind(email).first(), null)
+    assert.ok((await verifyPasskey(requestCookies, authenticator.registration(challengeValue))).status >= 400)
+
+    const withoutGrant = await options(grant)
+    const withoutGrantValue = (await withoutGrant.json()).challenge
+    assert.ok((await verifyPasskey(cookies(withoutGrant), authenticator.registration(withoutGrantValue))).status >= 400)
+
+    const withoutSession = await options(grant)
+    const withoutSessionValue = (await withoutSession.json()).challenge
+    assert.ok((await verifyPasskey([grant, cookies(withoutSession)].join('; '),
+      authenticator.registration(withoutSessionValue), false)).status >= 400)
+    assert.equal(await DB.prepare('SELECT id FROM user WHERE email = ?').bind(email).first(), null)
+
+    const valid = await options(grant)
+    const registration = await verifyPasskey([grant, cookies(valid)].join('; '), authenticator.registration((await valid.json()).challenge))
+    assert.equal(registration.status, 200)
+    const credential = await registration.json()
+    const cannotRemoveLastKey = await call('auth/passkey/delete-passkey', {
+      cookie: cookies(registration), method: 'POST', body: { id: credential.id },
+    })
+    assert.ok(cannotRemoveLastKey.status >= 400)
+    const session = await (await call('auth/get-session', { cookie: cookies(registration) })).json()
+    assert.equal(session.user.email, email)
+    assert.equal(session.user.emailVerified, true)
+    assert.equal((await options(grant)).status, 401)
+
+    const conflictingEmail = 'credential-conflict@example.invalid'
+    assert.equal((await send(conflictingEmail)).status, 200)
+    const conflictingGrant = cookies(await confirm(conflictingEmail))
+    const conflictingChallenge = await options(conflictingGrant)
+    const duplicateKey = await verifyPasskey([conflictingGrant, cookies(conflictingChallenge)].join('; '),
+      authenticator.registration((await conflictingChallenge.json()).challenge))
+    assert.ok(duplicateKey.status >= 400)
+    assert.equal(await DB.prepare('SELECT id FROM user WHERE email = ?').bind(conflictingEmail).first(), null)
+    const retry = await options(conflictingGrant)
+    assert.equal((await verifyPasskey([conflictingGrant, cookies(retry)].join('; '),
+      testAuthenticator().registration((await retry.json()).challenge))).status, 200)
+
+    const loginChallenge = await call('auth/passkey/generate-authenticate-options')
+    const assertion = authenticator.authentication((await loginChallenge.json()).challenge)
+    const login = await call('auth/passkey/verify-authentication', {
+      method: 'POST', cookie: cookies(loginChallenge), body: { response: assertion },
+    })
+    assert.equal(login.status, 200)
+    assert.equal((await (await call('auth/get-session', { cookie: cookies(login) })).json()).user.id, session.user.id)
+
+    const addKey = await options(cookies(login))
+    assert.equal(addKey.status, 200)
+    const added = await verifyPasskey([cookies(login), cookies(addKey)].join('; '),
+      testAuthenticator().registration((await addKey.json()).challenge), false)
+    assert.equal(added.status, 200)
+    assert.equal((await call('auth/passkey/delete-passkey', {
+      cookie: cookies(login), method: 'POST', body: { id: credential.id },
+    })).status, 200)
+    assert.equal((await call('auth/delete-user', { cookie: cookies(login), method: 'POST', body: {} })).status, 200)
+    assert.equal(await DB.prepare('SELECT id FROM user WHERE email = ?').bind(email).first(), null)
+  })
+
+  await t.test('expired codes and grants are rejected and scheduled cleanup removes temporary data', async () => {
+    const email = 'expired-fixture@example.invalid'
+    assert.equal((await send(email)).status, 200)
+    await DB.prepare('UPDATE registration_codes SET expires_at = ? WHERE email = ?').bind(Date.now() - 1, email).run()
+    assert.equal((await confirm(email)).status, 400)
+    await DB.prepare('UPDATE registration_codes SET sent_at = ? WHERE email = ?').bind(Date.now() - 61_000, email).run()
+    assert.equal((await send(email)).status, 200)
+    const confirmed = await confirm(email)
+    assert.equal(confirmed.status, 200)
+    await DB.prepare('UPDATE registration_grants SET expires_at = ? WHERE email = ?').bind(Date.now() - 1, email).run()
+    assert.equal((await options(cookies(confirmed))).status, 401)
+    await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: new Date() })
+    assert.equal(await DB.prepare('SELECT user_id FROM registration_grants WHERE email = ?').bind(email).first(), null)
+  })
 })

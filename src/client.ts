@@ -14,6 +14,7 @@ export interface Viewer {
 export interface Config {
   auth: boolean
   google: boolean
+  emailRegistration: boolean
   turnstile: string
 }
 

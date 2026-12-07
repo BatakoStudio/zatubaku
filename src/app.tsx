@@ -4,9 +4,9 @@ import { api, readGuestIds, saveGuestIds, type Config, type FeedResponse, type V
 import type { Card, Post } from './content'
 import { CloudStream } from './cloud-stream'
 import { BellyContours, Landscape, StarField } from './ui'
-import { AccountPanel, AdminPanel, Detail, HistoryPanel, Policies, PostsPanel, RightsPanel } from './panels'
+import { AccountPanel, AdminPanel, Detail, HistoryPanel, Policies, PostsPanel, RegistrationPanel, RightsPanel } from './panels'
 
-const guestConfig: Config = { auth: false, google: false, turnstile: '' }
+const guestConfig: Config = { auth: false, google: false, emailRegistration: false, turnstile: '' }
 
 function currentRoute() {
   return location.hash.slice(1) || 'sky'
@@ -197,11 +197,13 @@ export function App() {
             history={hidden.has(articleId)} me={me ?? null} config={config} onClose={closePeek} onEat={eat} onUneat={uneat} />}
           {inBelly && <HistoryPanel me={me ?? null} guest={guest} revision={eaten.length} onPeek={id => setPeek({ id, from: 'history' })} importGuest={importGuest} />}
           {route === 'account' && <AccountPanel me={me ?? null} config={config} refreshMe={refreshMe} />}
+          {route === 'register' && (me ? <AccountPanel me={me} config={config} refreshMe={refreshMe} />
+            : <RegistrationPanel config={config} refreshMe={refreshMe} />)}
           {route === 'mine' && (me ? <PostsPanel /> : <LoginLink />)}
           {route === 'admin' && (me?.admin ? <AdminPanel /> : <LoginLink />)}
           {route === 'rights' && <RightsPanel config={config} />}
           {['terms', 'privacy', 'guidelines', 'ai'].includes(route) && <Policies page={route} />}
-          {articleId === undefined && !['history', 'account', 'mine', 'admin', 'rights', 'terms', 'privacy', 'guidelines', 'ai'].includes(route) &&
+          {articleId === undefined && !['history', 'account', 'register', 'mine', 'admin', 'rights', 'terms', 'privacy', 'guidelines', 'ai'].includes(route) &&
             <section><h1>ページが見つかりません</h1><a className="button primary" href="#sky">雑学の空に戻る</a></section>}
         </div>
         {inBelly && <a href="#sky" className="belly-exterior" aria-label="お腹の外に出て雑学の空へ">

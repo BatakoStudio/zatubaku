@@ -1,0 +1,164 @@
+import { createHmac, randomBytes, randomInt } from 'node:crypto'
+import { HTTPException } from 'hono/http-exception'
+import { mailEnabled, sendMail } from './mail'
+import type { Bindings } from './auth'
+
+const minute = 60_000
+const hour = 60 * minute
+const grantDuration = 10 * minute
+const attemptLimit = 5
+const emailSendLimit = 5
+const ipSendLimit = 20
+
+function digest(env: Bindings, scope: string, ...values: string[]) {
+  return createHmac('sha256', env.BETTER_AUTH_SECRET!)
+    .update(JSON.stringify([scope, ...values])).digest('hex')
+}
+
+function rateLimited() {
+  return new HTTPException(429, { message: '時間をおいてから、確認コードを再送してください。' })
+}
+
+export async function sendRegistrationCode(env: Bindings, email: string, ip: string) {
+  if (!mailEnabled(env)) throw new HTTPException(503, { message: 'メールアドレスでの登録は現在準備中です。' })
+  const now = Date.now()
+  const ipLimit = await env.DB.prepare(`
+    INSERT INTO registration_ip_limits (ip_hash, window_started_at, sends) VALUES (?1, ?2, 1)
+    ON CONFLICT (ip_hash) DO UPDATE SET
+      sends = CASE WHEN window_started_at <= ?3 THEN 1 ELSE sends + 1 END,
+      window_started_at = CASE WHEN window_started_at <= ?3 THEN ?2 ELSE window_started_at END
+    WHERE window_started_at <= ?3 OR sends < ?4
+    RETURNING sends
+  `).bind(digest(env, 'registration-ip', ip), now, now - hour, ipSendLimit).first()
+  if (!ipLimit) throw rateLimited()
+
+  const previous = await env.DB.prepare('SELECT code_hash FROM registration_codes WHERE email = ?')
+    .bind(email).first<string>('code_hash')
+  let code: string
+  let codeHash: string
+  do {
+    code = String(randomInt(1_000_000)).padStart(6, '0')
+    codeHash = digest(env, 'registration-code', email, code)
+  } while (codeHash === previous)
+
+  const allowed = await env.DB.prepare(`
+    INSERT INTO registration_codes
+      (email, code_hash, sent_at, expires_at, window_started_at, sends, failures)
+    VALUES (?1, ?2, ?3, ?4, ?3, 1, 0)
+    ON CONFLICT (email) DO UPDATE SET
+      code_hash = excluded.code_hash, sent_at = excluded.sent_at, expires_at = excluded.expires_at,
+      sends = CASE WHEN window_started_at <= ?5 THEN 1 ELSE sends + 1 END,
+      failures = CASE WHEN window_started_at <= ?5 THEN 0 ELSE failures END,
+      window_started_at = CASE WHEN window_started_at <= ?5 THEN ?3 ELSE window_started_at END
+    WHERE sent_at <= ?6 AND (window_started_at <= ?5 OR (sends < ?7 AND failures < ?8))
+    RETURNING sent_at
+  `).bind(email, codeHash, now, now + 5 * minute, now - hour, now - minute, emailSendLimit, attemptLimit).first()
+  if (!allowed) throw rateLimited()
+
+  try {
+    await sendMail(env, {
+      to: email,
+      subject: 'ザツバクの新規登録 確認コード',
+      text: `確認コードは ${code} です。有効期限は5分です。登録に心当たりがない場合は、このメールを破棄してください。`,
+    })
+  } catch {
+    await env.DB.prepare('UPDATE registration_codes SET expires_at = 0 WHERE email = ? AND sent_at = ?')
+      .bind(email, now).run()
+    throw new HTTPException(502, { message: '確認コードを送信できませんでした。1分後に再送してください。' })
+  }
+}
+
+export async function verifyRegistrationCode(env: Bindings, email: string, code: string) {
+  const now = Date.now()
+  const token = randomBytes(32).toString('base64url')
+  const userId = crypto.randomUUID()
+  // Count failed guesses and consume a matching code in the same write. Use a
+  // batch so a successful check cannot consume a code without issuing its grant.
+  const codeHash = digest(env, 'registration-code', email, code)
+  const [existing, , updated] = await env.DB.batch<{ verified?: number }>([
+    env.DB.prepare('SELECT id FROM user WHERE email = ? COLLATE NOCASE').bind(email),
+    env.DB.prepare(`
+      INSERT INTO registration_grants (user_id, email, token_hash, expires_at)
+      SELECT ?1, ?2, ?3, ?4
+      WHERE EXISTS (
+        SELECT 1 FROM registration_codes
+        WHERE email = ?2 AND code_hash = ?5 AND expires_at > ?6 AND failures < ?7
+      ) AND NOT EXISTS (SELECT 1 FROM user WHERE email = ?2 COLLATE NOCASE)
+    `).bind(userId, email, digest(env, 'registration-grant', token), now + grantDuration, codeHash, now, attemptLimit),
+    env.DB.prepare(`
+      UPDATE registration_codes SET
+        failures = failures + CASE WHEN code_hash = ?2 THEN 0 ELSE 1 END,
+        expires_at = CASE WHEN code_hash = ?2 THEN 0 ELSE expires_at END
+      WHERE email = ?1 AND expires_at > ?3 AND failures < ?4
+      RETURNING code_hash = ?2 AS verified
+    `).bind(email, codeHash, now, attemptLimit),
+  ])
+  if (!updated.results[0]?.verified) {
+    throw new HTTPException(400, { message: '確認コードを確認してください。期限切れや入力上限に達した場合は、時間をおいて再送してください。' })
+  }
+  return existing.results.length ? { status: 'existing' as const } : { status: 'verified' as const, token }
+}
+
+const cookieName = 'zatubaku_registration'
+
+export function registrationCookie(token: string, secure: boolean) {
+  return `${cookieName}=${token}; Max-Age=${token ? grantDuration / 1000 : 0}; Path=/api/auth/passkey; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`
+}
+
+export async function registrationGrant(env: Bindings, headers: Headers | undefined) {
+  const token = headers?.get('cookie')?.split(';').map(cookie => cookie.trim())
+    .find(cookie => cookie.startsWith(cookieName + '='))?.slice(cookieName.length + 1)
+  if (!token || !/^[\w-]{43}$/.test(token)) return null
+  return env.DB.prepare(`
+    SELECT user_id AS id, email FROM registration_grants
+    WHERE token_hash = ? AND expires_at > ? AND completed_at IS NULL
+  `).bind(digest(env, 'registration-grant', token), Date.now()).first<{ id: string; email: string }>()
+}
+
+export async function cleanRegistration(env: Bindings) {
+  const now = Date.now()
+  await env.DB.batch([
+    env.DB.prepare(`DELETE FROM user WHERE id IN (
+      SELECT user_id FROM registration_grants WHERE expires_at <= ? AND completed_at IS NULL
+    )`).bind(now),
+    env.DB.prepare('DELETE FROM registration_grants WHERE expires_at <= ?').bind(now),
+    env.DB.prepare('DELETE FROM registration_codes WHERE window_started_at <= ? AND expires_at <= ?').bind(now - hour, now),
+    env.DB.prepare('DELETE FROM registration_ip_limits WHERE window_started_at <= ?').bind(now - hour),
+    env.DB.prepare('DELETE FROM verification WHERE expires_at <= ?').bind(now),
+  ])
+}
+
+export async function claimRegistration(env: Bindings, userId: string) {
+  const now = Date.now()
+  const claim = crypto.randomUUID()
+  const [claimed, staged] = await env.DB.batch([
+    env.DB.prepare(`
+      UPDATE registration_grants SET claim = ?3
+      WHERE user_id = ?2 AND expires_at > ?1 AND claim IS NULL AND completed_at IS NULL
+        AND COALESCE((SELECT value FROM settings WHERE name = 'registrations'), 1) = 1
+        AND NOT EXISTS (
+          SELECT 1 FROM user WHERE email = registration_grants.email COLLATE NOCASE
+        )
+      RETURNING user_id
+    `).bind(now, userId, claim),
+    env.DB.prepare(`
+      INSERT INTO user (id, name, email, email_verified, created_at, updated_at)
+      SELECT user_id, 'ザツバクの仲間', email, 1, ?1, ?1
+      FROM registration_grants WHERE user_id = ?2 AND claim = ?3
+      RETURNING id
+    `).bind(now, userId, claim),
+  ])
+  return Boolean(claimed.results.length && staged.results.length)
+}
+
+export async function releaseRegistration(env: Bindings, userId: string) {
+  await env.DB.batch([
+    env.DB.prepare(`
+      DELETE FROM user WHERE id = ? AND id IN (
+        SELECT user_id FROM registration_grants WHERE completed_at IS NULL
+      )
+    `).bind(userId),
+    env.DB.prepare('UPDATE registration_grants SET claim = NULL WHERE user_id = ? AND completed_at IS NULL')
+      .bind(userId),
+  ])
+}

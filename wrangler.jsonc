@@ -18,5 +18,5 @@
     { "name": "READ_LIMIT", "namespace_id": "1001", "simple": { "limit": 90, "period": 60 } },
     { "name": "WRITE_LIMIT", "namespace_id": "1002", "simple": { "limit": 20, "period": 60 } }
   ],
-  "triggers": { "crons": ["13 0,8,16 * * *"] }
+  "triggers": { "crons": ["13 0,8,16 * * *", "*/15 * * * *"] }
 }

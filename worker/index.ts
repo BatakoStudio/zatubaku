@@ -8,6 +8,8 @@ import { avatarNames, categories, limits, reportReasons } from '../src/content'
 import { cardFields, publicFields, visible } from './access'
 import { authEnabled, createAuth, enabled, getOrigin, googleEnabled, type Bindings } from './auth'
 import { generateTrivia } from './generate'
+import { mailEnabled } from './mail'
+import { cleanRegistration, registrationCookie, releaseRegistration, sendRegistrationCode, verifyRegistrationCode } from './registration'
 import { fingerprint } from './fingerprint'
 import { eats, posts, profiles, reports, rightsClaims } from './schema'
 
@@ -48,7 +50,7 @@ async function identity(c: RequestContext, required?: false): Promise<Identity |
 async function identity(c: RequestContext, required = false) {
   const auth = c.req.header('Cookie') ? createAuth(c.env) : null
   const session = auth ? await auth.api.getSession({ headers: c.req.raw.headers }) : null
-  if (session) {
+  if (session?.user.emailVerified) {
     const suspended = await c.env.DB.prepare('SELECT suspended FROM profiles WHERE user_id = ?')
       .bind(session.user.id).first<number>('suspended')
     if (!suspended) return session.user
@@ -119,11 +121,30 @@ app.onError((error, c) => {
   return c.json({ error: '処理できませんでした。時間をおいてお試しください。' }, 500)
 })
 
-app.get('/api/config', c => c.json({
+app.get('/api/config', async c => c.json({
   auth: authEnabled(c.env),
   google: authEnabled(c.env) && googleEnabled(c.env),
   turnstile: c.env.TURNSTILE_SITE_KEY || '',
+  emailRegistration: authEnabled(c.env) && mailEnabled(c.env) && await enabled(c.env, 'registrations'),
 }))
+
+const registrationEmail = z.string().trim().max(254).toLowerCase().pipe(z.email())
+
+app.post('/api/registration/send', async c => {
+  if (!authEnabled(c.env) || !await enabled(c.env, 'registrations')) throw unavailable()
+  const { email } = await input(c, z.object({ email: registrationEmail }))
+  await sendRegistrationCode(c.env, email, c.req.header('CF-Connecting-IP') ?? 'local')
+  return c.json({ ok: true })
+})
+
+app.post('/api/registration/verify', async c => {
+  if (!authEnabled(c.env) || !await enabled(c.env, 'registrations')) throw unavailable()
+  const { email, code } = await input(c, z.object({ email: registrationEmail, code: z.string().regex(/^\d{6}$/) }))
+  const result = await verifyRegistrationCode(c.env, email, code)
+  const secure = getOrigin(c.env).protocol === 'https:'
+  c.header('Set-Cookie', registrationCookie(result.status === 'verified' ? result.token : '', secure))
+  return c.json({ status: result.status })
+})
 
 // Keep the exposed authentication surface limited to the supported UI actions.
 const authGet = new Set(['callback/google', 'get-session', 'passkey/generate-register-options',
@@ -134,9 +155,34 @@ const authPost = new Set(['sign-in/social', 'sign-out', 'delete-user', 'passkey/
 app.on(['GET', 'POST'], ['/api/auth/*'], async c => {
   const path = c.req.path.slice('/api/auth/'.length)
   if (!(c.req.method === 'GET' ? authGet : authPost).has(path)) throw unavailable()
-  const auth = createAuth(c.env)
+  let claimedUser: string | undefined
+  const auth = createAuth(c.env, id => { claimedUser = id })
   if (!auth) return c.json({ error: 'ログインは現在準備中です。' }, 503)
-  return auth.handler(c.req.raw)
+  const managesPasskey = ['passkey/generate-register-options', 'passkey/verify-registration',
+    'passkey/list-user-passkeys', 'passkey/update-passkey', 'passkey/delete-passkey'].includes(path)
+  if ((managesPasskey || path === 'get-session') && c.req.header('Cookie')) {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers, query: { disableCookieCache: true } })
+    if (session && !session.user.emailVerified) {
+      if (path === 'get-session') return c.json(null)
+      throw new HTTPException(403, { message: '認証済みのメールアドレスが必要です。' })
+    }
+    if (session && ['passkey/generate-register-options', 'passkey/verify-registration'].includes(path)
+      && Date.now() - session.session.createdAt.getTime() >= 86_400_000) {
+      throw new HTTPException(403, { message: 'ログインし直してからパスキーを登録してください。' })
+    }
+  }
+  try {
+    const response = await auth.handler(c.req.raw)
+    if (response.ok && claimedUser) {
+      // The Better Auth response may have immutable headers.
+      const result = new Response(response.body, response)
+      result.headers.append('Set-Cookie', registrationCookie('', getOrigin(c.env).protocol === 'https:'))
+      return result
+    }
+    return response
+  } finally {
+    if (claimedUser) await releaseRegistration(c.env, claimedUser)
+  }
 })
 
 app.get('/api/me', async c => {
@@ -399,6 +445,7 @@ app.all('/api/*', c => c.json({ error: 'ページが見つかりません。' },
 export default {
   fetch: app.fetch,
   async scheduled(event: ScheduledController, env: Bindings) {
-    if (event.scheduledTime > Date.now() - day) await generateTrivia(env, event.scheduledTime)
+    if (event.cron === '*/15 * * * *') await cleanRegistration(env)
+    else if (event.scheduledTime > Date.now() - day) await generateTrivia(env, event.scheduledTime)
   },
 }

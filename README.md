@@ -37,10 +37,13 @@ npm audit --audit-level=moderate
 | `APP_ORIGIN` | サービスのオリジン。ローカルは `http://localhost:5173` |
 | `BETTER_AUTH_SECRET` | 十分なエントロピーのある32文字以上の秘密値。例 `openssl rand -hex 32` |
 | `GOOGLE_CLIENT_ID`、`GOOGLE_CLIENT_SECRET` | Google OAuth ウェブアプリの認証情報。ローカルのコールバックは `http://localhost:5173/api/auth/callback/google` |
+| `RESEND_API_KEY` | Resendの送信キー。本番ではWorkers Secretsに登録 |
+| `MAIL_FROM` | Resendで確認済みの送信ドメインを使う送信元メールアドレス |
+| `MAIL_REPLY_TO` | 返信先メールアドレス |
 | `TURNSTILE_SITE_KEY`、`TURNSTILE_SECRET` | 通報と権利侵害の申出で使用するサイトキーと秘密鍵。ウィジェットでサービスのホスト名を許可 |
 | `ADMIN_USER_IDS` | 管理者の内部ユーザーIDをカンマ区切りで指定 |
 
-Google で初回ログインした後、アカウント画面からパスキーを登録できます。登録には最近のログインが必要です。Touch ID / Face ID の利用可否は端末と認証器によって異なります。アカウント間でのOAuth自動リンクは無効です。Googleとの連携に必要な認証後、OAuthトークンを永続化しません。初回の管理者IDは、管理者にする本人の Google ログイン後に D1 で本人の `user.id` を確認し、秘密値として設定します。
+メールアドレスで新規登録する場合は、Resendで送信した6桁の確認コードで所有を確認し、パスキーを登録するとログインできます。確認コードの有効期限は5分、登録専用の有効期限は10分です。ログインにはGoogleまたは登録済みパスキーを使います。Google で初回ログインした後、アカウント画面からパスキーを登録できます。登録には最近のログインが必要です。Touch ID / Face ID の利用可否は端末と認証器によって異なります。アカウント間でのOAuth自動リンクは無効です。Googleとの連携に必要な認証後、OAuthトークンを永続化しません。初回の管理者IDは、管理者にする本人の Google ログイン後に D1 で本人の `user.id` を確認し、秘密値として設定します。
 
 通常通報はログイン、登録後24時間の経過、Turnstileの確認が必要です。投稿・通報の新規作成はそれぞれ過去24時間で5件までです。通常通報は1件で72時間後、2件で2件目から24時間後、3件目で即時に非公開となり、既存の期限は延長しません。重大な理由の通報は即時です。通報されている投稿の編集は管理者の判断まで停止します。削除は論理削除で、確定した公開制限や通報を再投稿で回避しにくくするため正規化したタイトルと本文の一致を照合します。言い換えた転載や、複数人を装う行為への対策は、Turnstile、登録後の待機、上限、管理画面での確認を組み合わせます。
 
@@ -55,7 +58,7 @@ Cron は UTC 00:13、08:13、16:13 に起動します。管理画面から AI �
 ## 本番公開前
 
 1. Cloudflare の Workers Free を使用し、本番用 D1 を作成してください。IDを `wrangler.jsonc` のダミーIDに代入し、`npx wrangler d1 migrations apply DB --remote` で本番DBに初期スキーマと初期データを適用します。
-2. 本番用の `APP_ORIGIN` を設定します。予定ドメインを使う場合は `https://zatubaku.batako.net` です。Google に同じオリジンの `/api/auth/callback/google` を登録し、Turnstile の許可ホスト名も一致させます。秘密値は `npx wrangler secret put <名前>` で登録します。開発用のクライアント情報と本番用の認証情報は分けてください。
+2. 本番用の `APP_ORIGIN` を設定します。予定ドメインを使う場合は `https://zatubaku.batako.net` です。Google に同じオリジンの `/api/auth/callback/google` を登録し、Turnstile の許可ホスト名も一致させます。秘密値は `npx wrangler secret put <名前>` で登録します。メール登録を有効にする場合は `npx wrangler secret put RESEND_API_KEY` と `MAIL_FROM`、`MAIL_REPLY_TO` の設定が必要です。開発用のクライアント情報と本番用の認証情報は分けてください。
 3. カスタムドメインを設定し、`npm run deploy` を実行します。Google の実アカウント、パスキーを使う各端末、Turnstile、管理者による申出確認、Viwelta の本番動作を確認してください。権利侵害の申出を確認する担当者・確認頻度と、アプリ内に掲載した規約・プライバシーポリシーの文面も公開前に確認します。
 
 Workers Free は1日10万件の Workers リクエスト、D1は1日500万行の読み取り・10万行の書き込み、Workers AIは1日1万 Neurons が無料枠です。静的アセットは直接配信し、公開APIは最大12件のカードを返します。公開APIは雲の手持ちが少なくなったときにだけ次のページを取得します。公開経路は同じ公開条件を使用します。キャッシュは抑止し、覗き見のたびに詳細を再取得します。Workers のIP単位の制限は地域ごとの概算です。投稿・通報の件数上限は D1 が更新時に判定します。[Workers の料金](https://developers.cloudflare.com/workers/platform/pricing/) · [D1 の料金](https://developers.cloudflare.com/d1/platform/pricing/) · [Workers AI の料金](https://developers.cloudflare.com/workers-ai/platform/pricing/) · [Workers のレート制限](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) · [Turnstile のプラン](https://developers.cloudflare.com/turnstile/plans/)
