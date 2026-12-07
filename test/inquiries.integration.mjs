@@ -28,7 +28,7 @@ test('inquiry intake, management, limits and notification retries', async t => {
     name: 'inquiries-integration', main: resolve(output, config.main),
     compatibility_date: config.compatibility_date, compatibility_flags: config.compatibility_flags,
     d1_databases: config.d1_databases.map(db => ({ ...db, database_id: crypto.randomUUID(), migrations_dir: resolve(output, db.migrations_dir) })),
-    vars: { APP_ORIGIN: origin, BETTER_AUTH_SECRET: secret, ADMIN_USER_IDS: 'staff',
+    vars: { APP_ORIGIN: origin, BETTER_AUTH_SECRET: secret,
       TURNSTILE_SITE_KEY: 'fixture', TURNSTILE_SECRET: 'fixture', RESEND_API_KEY: 'fixture',
       MAIL_FROM: 'from@example.invalid', MAIL_REPLY_TO: 'reply@example.invalid', ADMIN_USER_EMAILS: 'staff@example.invalid, second@example.invalid, STAFF@example.invalid' },
   } }] })

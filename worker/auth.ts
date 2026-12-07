@@ -22,7 +22,6 @@ export interface Bindings {
   REGISTRATION_MAIL_HOURLY_LIMIT?: string
   TURNSTILE_SECRET?: string
   TURNSTILE_SITE_KEY?: string
-  ADMIN_USER_IDS?: string
   ADMIN_USER_EMAILS?: string
 }
 

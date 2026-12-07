@@ -84,7 +84,7 @@ test('the built Worker enforces access, moderation visibility, and contact form 
         ...database, database_id: crypto.randomUUID(), migrations_dir: resolve(output, database.migrations_dir),
       })),
       vars: {
-        APP_ORIGIN: origin, ADMIN_USER_IDS: 'staff-fixture', TURNSTILE_SITE_KEY: 'site-key-fixture',
+        APP_ORIGIN: origin, ADMIN_USER_EMAILS: 'staff-fixture@example.invalid', TURNSTILE_SITE_KEY: 'site-key-fixture',
         BETTER_AUTH_SECRET: secret, TURNSTILE_SECRET: 'turnstile-secret-fixture',
         REGISTRATION_MAIL_HOURLY_LIMIT: '40', RESEND_API_KEY: 'resend-fixture', MAIL_FROM: 'sender@example.invalid', MAIL_REPLY_TO: 'reply@example.invalid',
         GOOGLE_CLIENT_ID: 'oauth-fixture.apps.googleusercontent.com', GOOGLE_CLIENT_SECRET: 'oauth-secret-fixture',
