@@ -229,7 +229,7 @@ html:has(.home) { overflow: hidden; overscroll-behavior: none; }
 .belly-chamber {
   --frame: #a4719b;
   position: relative; z-index: 2; isolation: isolate; overflow: hidden;
-  width: min(820px, 100% - 48px); min-height: 285px; padding: clamp(29px, 5vw, 57px);
+  box-sizing: border-box; width: min(740px, 100% - 48px); min-height: 285px; padding: clamp(29px, 5vw, 57px);
   border: 1px solid #d39bae;
   border-radius: 15% 13% 12% 14% / min(68px, 14%) min(79px, 15%) min(67px, 14%) min(62px, 13%);
   background: radial-gradient(ellipse at 27% 0%, #d6978852, transparent 57%),
@@ -269,7 +269,7 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 .fine a, .text-link { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
 .form-message { padding: 9px 12px; background: var(--soft); border-radius: 10px; color: var(--ink); margin: 9px 0; }
 .inner-sky:has(.auth-page) { padding-block-start: clamp(32px, 9svh, 92px); }
-.auth-page { width: min(420px, 100%); margin: 0 auto; text-align: center; }
+.auth-page { width: 100%; margin: 0 auto; text-align: center; }
 .auth-page .page-heading { margin-bottom: clamp(20px, 4vw, 30px); }
 .auth-page .page-heading h1 { font-size: clamp(1.65rem, 4vw, 2.4rem); text-wrap: balance; }
 .auth-page .page-heading p { margin-top: 10px; font-size: .9rem; text-wrap: balance; }
@@ -293,7 +293,7 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 .auth-enrollment .turnstile-widget + p:empty { display: none; }
 .auth-enrollment .auth-alternate { font-size: .85rem; }
 
-.account-page { width: min(680px, 100%); text-align: start; }
+.account-page { width: 100%; text-align: start; }
 .account-page .page-heading { text-align: center; }
 .account-page > .auth-panel + .auth-panel { margin-block-start: 16px; }
 .account-passkeys { list-style: none; padding: 0; }
@@ -344,7 +344,6 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 .history-card-icon { box-sizing: content-box; padding: 8px; border-radius: 50%; color: #ddc9ff; background: var(--soft); }
 .history-card-title { display: grid; gap: 5px; line-height: 1.55; }
 .compact-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.inner-page:has(.admin-page) { width: min(960px, 100% - 48px); }
 .admin-page { display: grid; gap: clamp(16px, 3vw, 24px); }
 .admin-page > .page-heading, .admin-page > .form-message { margin: 0; }
 .admin-page > .page-heading { padding-bottom: 18px; border-bottom: 1px solid var(--frame); }
@@ -436,9 +435,8 @@ h2 { font-size: 1.14rem; font-weight: 800; }
   .cloud-title { font-size: clamp(.72rem, 3.05vw, .92rem); }
   .modal-content { padding: 21px; }
   .inner-page { width: calc(100% - 32px); }
-  .inner-page:has(.admin-page) { width: calc(100% - 32px); }
   .belly-sky { padding-top: 36px; }
-  .belly-chamber { width: calc(100% - 46px); padding: 24px 18px 26px; }
+  .belly-chamber { width: 100%; padding: 24px 18px 26px; }
   .history-heading { gap: 10px; }
   .history-heading h1 { font-size: clamp(1.38rem, 5.6vw, 1.85rem); }
   .history-heading p { font-size: .88rem; }
