@@ -8,7 +8,9 @@
     "preview": "vite preview",
     "check": "tsc --noEmit",
     "deploy": "npm run build && wrangler deploy",
-    "db:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "db:migrate:remote:status": "wrangler d1 migrations list DB --remote",
     "db:generate": "drizzle-kit generate",
     "test": "node --test test/*.test.mjs",
     "test:worker": "npm run build && node --test test/worker.integration.mjs"
