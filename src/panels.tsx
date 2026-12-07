@@ -42,7 +42,7 @@ export function Detail({ id, history, me, config, fullPage = false, onClose, onE
   id: string; history: boolean; me: Viewer | null; config: Config; fullPage?: boolean;
   onClose: () => void; onEat: (post: Post) => Promise<void>; onUneat: (post: Post) => Promise<void>;
 }) {
-  const [post, setPost] = useState<Post>()
+  const [post, setPost] = useState<Post & { canReport: boolean }>()
   const [error, setError] = useState('')
   const [reporting, setReporting] = useState(false)
   const [reported, setReported] = useState(false)
@@ -53,10 +53,10 @@ export function Detail({ id, history, me, config, fullPage = false, onClose, onE
   const action = useAction()
   useEffect(() => {
     let active = true
-    void api<Post>('posts/' + encodeURIComponent(id)).then(data => { if (active) setPost(data) })
+    void api<Post & { canReport: boolean }>('posts/' + encodeURIComponent(id)).then(data => { if (active) setPost(data) })
       .catch((error: Error) => { if (active) setError(error.message) })
     return () => { active = false }
-  }, [id])
+  }, [id, me?.id])
 
   useEffect(() => {
     if (!animation) return
@@ -94,9 +94,9 @@ export function Detail({ id, history, me, config, fullPage = false, onClose, onE
           await navigator.clipboard.writeText(`${location.origin}/#post/${id}`)
         }, '雑学へのリンクをコピーしました。')}><Share2 size={14} />共有</button>
         {!fullPage && <a className="detail-link" href={`#post/${id}`}>記事ページで読む</a>}
-        {me && !reported && <button className="detail-link" onClick={() => setReporting(!reporting)} aria-expanded={reporting}><Flag size={14} />通報</button>}
+        {me && post.canReport && !reported && <button className="detail-link" onClick={() => setReporting(!reporting)} aria-expanded={reporting}><Flag size={14} />通報</button>}
       </div>
-      {reporting && <form className="panel nested form" onSubmit={event => {
+      {me && post.canReport && reporting && <form className="panel nested form" onSubmit={event => {
         event.preventDefault()
         void action.run(async () => {
           try {

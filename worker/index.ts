@@ -271,11 +271,22 @@ app.get('/api/feed', async c => {
     JSON.stringify({ pivot, after: last.id, wrapped: wrapped && last.id < pivot }) : null })
 })
 
+const reportMinAge = limits.reportAgeHours * 3_600_000
+
 app.get('/api/posts/:id', async c => {
-  const [item] = await db(c).select(publicFields).from(posts)
+  const [item] = await db(c).select({ ...publicFields, authorId: posts.authorId }).from(posts)
     .where(and(eq(posts.id, parse(idSchema, c.req.param('id'))), visible()))
   if (!item) throw unavailable()
-  return c.json(item)
+  const { authorId, ...post } = item
+  const user = await identity(c)
+  let canReport = false
+  if (user && user.id !== authorId && Date.now() - user.createdAt.getTime() >= reportMinAge &&
+      c.env.TURNSTILE_SITE_KEY && c.env.TURNSTILE_SECRET) {
+    const previous = await c.env.DB.prepare('SELECT 1 FROM reports WHERE user_id = ? AND post_id = ?')
+      .bind(user.id, post.id).first()
+    canReport = !previous
+  }
+  return c.json({ ...post, canReport })
 })
 
 app.post('/api/guest-history', async c => {
@@ -380,7 +391,7 @@ app.delete('/api/mine/:id', async c => {
 
 app.post('/api/posts/:id/report', async c => {
   const user = await identity(c, true)
-  if (Date.now() - user.createdAt.getTime() < limits.reportAgeHours * 3_600_000) {
+  if (Date.now() - user.createdAt.getTime() < reportMinAge) {
     throw new HTTPException(403, { message: '通報はアカウント登録から24時間後に利用できます。' })
   }
   const { reason, token } = await input(c, z.object({ reason: z.enum(Object.keys(reportReasons)), token: z.string().max(2048) }))
@@ -462,11 +473,16 @@ app.post('/api/admin', async c => {
         prepare("UPDATE reports SET active = 0 WHERE post_id = ? AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND status = 'public' AND hide_at IS NULL)", data.id, data.id),
       ]
       break
-    case 'dismiss':
-      changes = [
-        prepare('UPDATE reports SET active = 0 WHERE id = ?', data.id),
-      ]
-      break
+    case 'dismiss': {
+      // Check and record the transition in the same transaction as the update.
+      const [, updated] = await c.env.DB.batch([
+        prepare('INSERT INTO audit SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM reports WHERE id = ? AND active = 1)',
+          crypto.randomUUID(), admin.id, data.action, data.id, now, data.id),
+        prepare('UPDATE reports SET active = 0 WHERE id = ? AND active = 1', data.id),
+      ])
+      if (!updated.meta.changes) throw new HTTPException(404, { message: '対象が見つからないか、操作できません。' })
+      return c.json({ ok: true })
+    }
     case 'close_claim':
       changes = [prepare('DELETE FROM rights_claims WHERE id = ?', data.id)]
       break
