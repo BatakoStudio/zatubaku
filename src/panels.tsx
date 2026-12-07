@@ -240,28 +240,29 @@ export function RegistrationPanel({ config, refreshMe, recovery = false }: {
     if (!action.busy) void action.run(work)
   }
 
-  return <section>
-    <PageHeading icon={<LogIn size={24} />} title={recovery ? 'アカウント復旧' : '新規登録'} />
-    <div className="panel form">
+  return <section className="auth-page">
+    <header className="page-heading">
+      <h1>{recovery ? 'アカウント復旧' : '新規登録'}</h1>
+    </header>
+    <div className="panel auth-panel auth-enrollment">
       <Notice text={action.message} />
       {stage === 'choice' && <>
         {config.google && <GoogleButton action={action} />}
         <button type="button" className="button secondary" disabled={!config.emailRegistration || action.busy}
           onClick={() => setStage('email')}>メールアドレスで登録</button>
         {!config.emailRegistration && <p className="fine">メールアドレスでの登録は現在準備中です。</p>}
-        <p className="fine">登録前に <a href="#terms">利用規約</a> と <a href="#privacy">プライバシーポリシー</a> をご確認ください。</p>
       </>}
       {stage === 'email' && recovery && !config.recovery && <p>アカウント復旧は現在準備中です。</p>}
-      {stage === 'email' && (!recovery || config.recovery) && <form className="form" onSubmit={event => submit(event, sendCode)}>
+      {stage === 'email' && (!recovery || config.recovery) && <form className="form auth-form" onSubmit={event => submit(event, sendCode)}>
         <label>メールアドレス
           <input type="email" autoComplete="email" maxLength={254} required value={email}
             onChange={event => setEmail(event.currentTarget.value)} />
         </label>
-        <Turnstile key={challenge} siteKey={config.turnstile} action={purpose + '_send'} onToken={setToken} />
+        <Turnstile size="compact" key={challenge} siteKey={config.turnstile} action={purpose + '_send'} onToken={setToken} />
         <button className="button primary" disabled={action.busy || !token}>確認コードを送信</button>
       </form>}
       {stage === 'code' && <>
-        <form className="form" onSubmit={event => submit(event, async () => {
+        <form className="form auth-form" onSubmit={event => submit(event, async () => {
           const { status } = await api<{ status: 'verified' | 'existing' | 'unavailable' }>(purpose + '/verify', 'POST', { email, code })
           setStage(status === 'verified' ? 'passkey' : status)
         })}>
@@ -272,11 +273,11 @@ export function RegistrationPanel({ config, refreshMe, recovery = false }: {
           </label>
           <button type="submit" className="button primary" disabled={action.busy}>確認する</button>
         </form>
-        {!resendAt && <Turnstile key={challenge} siteKey={config.turnstile} action={purpose + '_send'} onToken={setToken} />}
+        {!resendAt && <Turnstile size="compact" key={challenge} siteKey={config.turnstile} action={purpose + '_send'} onToken={setToken} />}
         <button type="button" className="button secondary" disabled={action.busy || resendAt > 0 || !token}
           onClick={() => void action.run(sendCode)}>確認コードを再送</button>
         {resendAt > 0 && <p className="fine">再送ボタンは送信から60秒後に使えます。</p>}
-        <button type="button" className="button secondary" disabled={action.busy}
+        <button type="button" className="button control auth-alternate" disabled={action.busy}
           onClick={() => { setToken(''); setStage('email') }}>メールアドレスを変更</button>
       </>}
       {stage === 'passkey' && <>
@@ -287,12 +288,15 @@ export function RegistrationPanel({ config, refreshMe, recovery = false }: {
           await refreshMe()
           location.hash = 'account'
         })}><Fingerprint size={19} />パスキーを登録</button>
-        <button type="button" className="button secondary" disabled={action.busy}
+        <button type="button" className="button control auth-alternate" disabled={action.busy}
           onClick={() => setStage('email')}>メール確認からやり直す</button>
       </>}
       {stage === 'existing' && <p>このメールアドレスは登録済みです。登録済みの方法でログインしてください。</p>}
       {stage === 'unavailable' && <p>このメールアドレスでは復旧できません。認証済みの登録メールアドレスを確認してください。</p>}
-      <a href="#account" className="text-link">ログインページへ</a>
+    </div>
+    <div className="auth-footer">
+      <a href="#account" className="text-link auth-link">ログインページへ</a>
+      {stage === 'choice' && <p className="fine">登録前に <a href="#terms">利用規約</a> と <a href="#privacy">プライバシーポリシー</a> をご確認ください。</p>}
     </div>
   </section>
 }
@@ -302,99 +306,112 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
   const passkeys = auth.useListPasskeys()
   const [renamingKey, setRenamingKey] = useState<string | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
+  if (!me) return <section className="auth-page">
+    <header className="page-heading">
+      <h1>ログイン・新規登録</h1>
+      <p>履歴を保存したり、自分の知っている雑学を投稿したりできます。</p>
+    </header>
+    <div className="panel auth-panel">
+      <Notice text={action.message} />
+      {config.google && <GoogleButton action={action} />}
+      {config.auth && <div className="login-passkey">
+        <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
+          requireSuccess(await auth.signIn.passkey(), 'パスキーでログインできませんでした。')
+          await refreshMe()
+        })}><Fingerprint size={19} aria-hidden />パスキーでログイン</button>
+        {config.recovery && <a href="#recover" className="text-link auth-link">パスキーを利用できない方</a>}
+      </div>}
+      {!config.auth && <p role="status">ログイン機能は現在準備中です。</p>}
+      {config.auth && (config.google || config.emailRegistration) &&
+        <div className="login-register">
+          <a href="#register" className="text-link auth-link">新規登録</a>
+        </div>}
+    </div>
+    <div className="auth-footer">
+      <a href="#sky" className="text-link auth-link">ゲストのまま雑学を楽しむ</a>
+      <p className="fine">登録前に <a href="#terms">利用規約</a> と <a href="#privacy">プライバシーポリシー</a> をご確認ください。</p>
+    </div>
+  </section>
+
   return <section>
-    <PageHeading icon={<Settings size={24} />} title={me ? 'アカウント' : 'ログイン・新規登録'}>
-      {me ? 'プロフィールとログイン方法を管理できます。' : '履歴を保存したり、自分の知っている雑学を投稿したりできます。'}
+    <PageHeading icon={<Settings size={24} />} title="アカウント">
+      プロフィールとログイン方法を管理できます。
     </PageHeading>
     <Notice text={action.message} />
-    {!me ? <div className="panel form">
-      {config.google && <GoogleButton action={action} />}
-      {config.auth && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
-        requireSuccess(await auth.signIn.passkey(), 'パスキーでログインできませんでした。')
+    <form key={me.id} className="panel form" onSubmit={event => {
+      event.preventDefault()
+      const values = new FormData(event.currentTarget)
+      void action.run(async () => {
+        await api('me', 'PATCH', { name: values.get('name'), avatar: values.get('avatar') })
         await refreshMe()
-      })}><Fingerprint size={19} />パスキーでログイン</button>}
-      {config.recovery && <a href="#recover" className="text-link">パスキーを利用できない方</a>}
-      {!config.auth && <p>ログイン機能は現在準備中です。</p>}
-      {config.auth && (config.google || config.emailRegistration) &&
-        <a href="#register" className="text-link">新規登録</a>}
-      <a href="#sky" className="text-link">ゲストのまま雑学を楽しむ</a>
-      <p className="fine">登録前に <a href="#terms">利用規約</a> と <a href="#privacy">プライバシーポリシー</a> をご確認ください。</p>
-    </div> : <>
-      <form key={me.id} className="panel form" onSubmit={event => {
-        event.preventDefault()
-        const values = new FormData(event.currentTarget)
-        void action.run(async () => {
-          await api('me', 'PATCH', { name: values.get('name'), avatar: values.get('avatar') })
+      }, 'プロフィールを保存しました。')
+    }}>
+      <h2>プロフィール</h2>
+      <label>表示名<input name="name" defaultValue={me.name} maxLength={30} required /></label>
+      <label>プロフィール画像<select name="avatar" defaultValue={me.avatar}>
+        {Object.entries(avatarNames).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+      </select></label>
+      <button className="button primary" disabled={action.busy}>保存する</button>
+      <a className="text-link" href="#mine">自分の投稿を管理</a>
+      {me.admin && <a className="text-link" href="#admin">運用管理</a>}
+    </form>
+    <div className="panel form">
+      <h2>パスキー</h2>
+      {me.googleLinked && <button type="button" className="button secondary" disabled={action.busy || !passkeys.data?.length}
+        onClick={() => void action.run(async () => {
+          await api('me/google', 'DELETE')
           await refreshMe()
-        }, 'プロフィールを保存しました。')
-      }}>
-        <h2>プロフィール</h2>
-        <label>表示名<input name="name" defaultValue={me.name} maxLength={30} required /></label>
-        <label>プロフィール画像<select name="avatar" defaultValue={me.avatar}>
-          {Object.entries(avatarNames).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
-        </select></label>
-        <button className="button primary" disabled={action.busy}>保存する</button>
-        <a className="text-link" href="#mine">自分の投稿を管理</a>
-        {me.admin && <a className="text-link" href="#admin">運用管理</a>}
-      </form>
-      <div className="panel form">
-        <h2>パスキー</h2>
-        {me.googleLinked && <button type="button" className="button secondary" disabled={action.busy || !passkeys.data?.length}
-          onClick={() => void action.run(async () => {
-            await api('me/google', 'DELETE')
-            await refreshMe()
-          }, 'Google連携を解除しました。')}>Google連携を解除</button>}
-        {((me.googleLinked && !passkeys.data?.length && !passkeys.isPending) ||
-          (!me.googleLinked && passkeys.data?.length === 1)) && <p className="fine">最後のログイン方法は削除できません。</p>}
-        <p className="fine">端末に応じて、Touch ID、Face ID、端末のPIN、セキュリティキーなどを使用します。</p>
-        {passkeys.isPending ? <p role="status">パスキーを確認しています…</p> : passkeys.error ? <p>パスキーを確認できませんでした。</p> : null}
-        <ul className="compact-list">{(passkeys.data ?? []).map(key => <li key={key.id}>
-          {renamingKey === key.id ? <form className="form" onSubmit={event => {
-            event.preventDefault()
-            const name = String(new FormData(event.currentTarget).get('name') ?? '').trim()
-            void action.run(async () => {
-              if (!name) throw new Error('名前を入力してください。')
-              requireSuccess(await auth.passkey.updatePasskey({ id: key.id, name }), '名前を変更できませんでした。')
-              setRenamingKey(null)
-            }, 'パスキーの名前を変更しました。')
-          }}>
-            <label>パスキーの名前<input name="name" required defaultValue={key.name ?? ''} /></label>
-            <button type="submit" className="button primary" disabled={action.busy}>保存する</button>
-            <button type="button" className="button secondary" disabled={action.busy}
-              onClick={() => setRenamingKey(null)}>キャンセル</button>
-          </form> : <>
-          <span>{key.name || 'パスキー'}</span>
-          <button type="button" className="button control" disabled={action.busy}
-            onClick={() => setRenamingKey(key.id)}>名前を変更</button>
-          <button className="button control" disabled={action.busy || (!me.googleLinked && passkeys.data?.length === 1)} onClick={() => void action.run(async () => {
-            requireSuccess(await auth.passkey.deletePasskey({ id: key.id }),
-              '削除できませんでした。パスキーだけでログインする場合は、少なくとも1件の登録が必要です。')
-          }, 'パスキーを削除しました。')}><Trash2 size={16} />削除</button>
-          </>}
-        </li>)}</ul>
-        <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
-          await registerPasskey('登録できませんでした。ログインし直してお試しください。')
-        }, 'パスキーを登録しました。')}><Plus size={16} />パスキーを登録</button>
-      </div>
-      <div className="panel form">
-        <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
-          requireSuccess(await auth.signOut(), 'ログアウトできませんでした。')
-          await refreshMe()
-          location.hash = 'sky'
-        })}>ログアウト</button>
-        <button className="button danger" onClick={() => setConfirmDelete(true)}>アカウントの削除</button>
-      </div>
-      {confirmDelete && <Modal title="アカウントを削除しますか？" onClose={() => setConfirmDelete(false)}>
-        <p>プロフィール、ログイン情報、食べた履歴を削除し、投稿は取り下げます。この操作は取り消せません。</p>
-        <Notice text={action.message} />
-        <button className="button danger" disabled={action.busy} onClick={() => void action.run(async () => {
-          requireSuccess(await auth.deleteUser(), '削除できませんでした。ログインし直してお試しください。')
-          await refreshMe()
-          setConfirmDelete(false)
-          location.hash = 'sky'
-        })}>削除する</button>
-      </Modal>}
-    </>}
+        }, 'Google連携を解除しました。')}>Google連携を解除</button>}
+      {((me.googleLinked && !passkeys.data?.length && !passkeys.isPending) ||
+        (!me.googleLinked && passkeys.data?.length === 1)) && <p className="fine">最後のログイン方法は削除できません。</p>}
+      <p className="fine">端末に応じて、Touch ID、Face ID、端末のPIN、セキュリティキーなどを使用します。</p>
+      {passkeys.isPending ? <p role="status">パスキーを確認しています…</p> : passkeys.error ? <p>パスキーを確認できませんでした。</p> : null}
+      <ul className="compact-list">{(passkeys.data ?? []).map(key => <li key={key.id}>
+        {renamingKey === key.id ? <form className="form" onSubmit={event => {
+          event.preventDefault()
+          const name = String(new FormData(event.currentTarget).get('name') ?? '').trim()
+          void action.run(async () => {
+            if (!name) throw new Error('名前を入力してください。')
+            requireSuccess(await auth.passkey.updatePasskey({ id: key.id, name }), '名前を変更できませんでした。')
+            setRenamingKey(null)
+          }, 'パスキーの名前を変更しました。')
+        }}>
+          <label>パスキーの名前<input name="name" required defaultValue={key.name ?? ''} /></label>
+          <button type="submit" className="button primary" disabled={action.busy}>保存する</button>
+          <button type="button" className="button secondary" disabled={action.busy}
+            onClick={() => setRenamingKey(null)}>キャンセル</button>
+        </form> : <>
+        <span>{key.name || 'パスキー'}</span>
+        <button type="button" className="button control" disabled={action.busy}
+          onClick={() => setRenamingKey(key.id)}>名前を変更</button>
+        <button className="button control" disabled={action.busy || (!me.googleLinked && passkeys.data?.length === 1)} onClick={() => void action.run(async () => {
+          requireSuccess(await auth.passkey.deletePasskey({ id: key.id }),
+            '削除できませんでした。パスキーだけでログインする場合は、少なくとも1件の登録が必要です。')
+        }, 'パスキーを削除しました。')}><Trash2 size={16} />削除</button>
+        </>}
+      </li>)}</ul>
+      <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
+        await registerPasskey('登録できませんでした。ログインし直してお試しください。')
+      }, 'パスキーを登録しました。')}><Plus size={16} />パスキーを登録</button>
+    </div>
+    <div className="panel form">
+      <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
+        requireSuccess(await auth.signOut(), 'ログアウトできませんでした。')
+        await refreshMe()
+        location.hash = 'sky'
+      })}>ログアウト</button>
+      <button className="button danger" onClick={() => setConfirmDelete(true)}>アカウントの削除</button>
+    </div>
+    {confirmDelete && <Modal title="アカウントを削除しますか？" onClose={() => setConfirmDelete(false)}>
+      <p>プロフィール、ログイン情報、食べた履歴を削除し、投稿は取り下げます。この操作は取り消せません。</p>
+      <Notice text={action.message} />
+      <button className="button danger" disabled={action.busy} onClick={() => void action.run(async () => {
+        requireSuccess(await auth.deleteUser(), '削除できませんでした。ログインし直してお試しください。')
+        await refreshMe()
+        setConfirmDelete(false)
+        location.hash = 'sky'
+      })}>削除する</button>
+    </Modal>}
   </section>
 }
 

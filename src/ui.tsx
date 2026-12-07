@@ -252,7 +252,7 @@ export function Landscape({ bite }: { bite: number | null }) {
 
 interface TurnstileWidget {
   render(element: HTMLElement, options: {
-    sitekey: string; action: string; callback: (token: string) => void;
+    sitekey: string; action: string; size?: 'compact'; callback: (token: string) => void;
     'expired-callback': () => void; 'error-callback': () => void;
   }): string
   remove(id: string): void
@@ -274,7 +274,9 @@ function getTurnstile() {
   return turnstileScript
 }
 
-export function Turnstile({ siteKey, action, onToken }: { siteKey: string; action: string; onToken: (token: string) => void }) {
+export function Turnstile({ siteKey, action, size, onToken }: {
+  siteKey: string; action: string; size?: 'compact'; onToken: (token: string) => void
+}) {
   const ref = useRef<HTMLDivElement>(null)
   const message = useRef<HTMLParagraphElement>(null)
   useEffect(() => {
@@ -283,7 +285,7 @@ export function Turnstile({ siteKey, action, onToken }: { siteKey: string; actio
     let widget: string | undefined
     getTurnstile().then(turnstile => {
       if (ref.current && active) widget = turnstile.render(ref.current, {
-        sitekey: siteKey, action, callback: onToken,
+        sitekey: siteKey, action, size, callback: onToken,
         'expired-callback': () => onToken(''), 'error-callback': () => onToken(''),
       })
     }).catch(() => { if (active && message.current) message.current.textContent = '確認機能を読み込めませんでした。' })
@@ -291,6 +293,6 @@ export function Turnstile({ siteKey, action, onToken }: { siteKey: string; actio
       active = false
       if (widget !== undefined) window.turnstile?.remove(widget)
     }
-  }, [action, onToken, siteKey])
-  return <><div ref={ref} /><p ref={message} role="status">{siteKey ? '' : '確認機能は現在準備中です。'}</p></>
+  }, [action, onToken, siteKey, size])
+  return <><div ref={ref} className="turnstile-widget" /><p ref={message} role="status">{siteKey ? '' : '確認機能は現在準備中です。'}</p></>
 }
