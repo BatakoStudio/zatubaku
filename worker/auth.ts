@@ -23,6 +23,7 @@ export interface Bindings {
   TURNSTILE_SECRET?: string
   TURNSTILE_SITE_KEY?: string
   ADMIN_USER_IDS?: string
+  ADMIN_USER_EMAILS?: string
 }
 
 export function getOrigin(env: Bindings) {

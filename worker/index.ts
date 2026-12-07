@@ -41,8 +41,9 @@ function db(c: RequestContext) {
   return drizzle(c.env.DB)
 }
 
-function isAdmin(c: RequestContext, id: string) {
-  return Boolean(c.env.ADMIN_USER_IDS?.split(',').some(value => value.trim() === id))
+function isAdmin(c: RequestContext, id: string, verifiedEmail?: string) {
+  return Boolean(c.env.ADMIN_USER_IDS?.split(',').some(value => value.trim() === id) ||
+    (verifiedEmail && c.env.ADMIN_USER_EMAILS?.split(',').some(value => value.trim().toLowerCase() === verifiedEmail.toLowerCase())))
 }
 
 async function identity(c: RequestContext, required: true): Promise<Identity>
@@ -61,7 +62,7 @@ async function identity(c: RequestContext, required = false) {
 
 async function requireAdmin(c: RequestContext) {
   const user = await identity(c, true)
-  if (!isAdmin(c, user.id)) throw originError()
+  if (!isAdmin(c, user.id, user.email)) throw originError()
   return user
 }
 
@@ -213,7 +214,7 @@ app.get('/api/me', async c => {
   const google = await c.env.DB.prepare("SELECT 1 FROM account WHERE user_id = ? AND provider_id = 'google'")
     .bind(user.id).first()
   return c.json({ user: { id: user.id, name: user.name, avatar: profile?.avatar ?? 'mint',
-    admin: isAdmin(c, user.id), googleLinked: Boolean(google) } })
+    admin: isAdmin(c, user.id, user.email), googleLinked: Boolean(google) } })
 })
 
 app.delete('/api/me/google', async c => {
@@ -470,12 +471,15 @@ app.post('/api/admin', async c => {
       changes = [prepare('DELETE FROM rights_claims WHERE id = ?', data.id)]
       break
     case 'suspend':
-    case 'restore':
-      if (isAdmin(c, data.id)) throw originError()
+    case 'restore': {
+      const verifiedEmail = await c.env.DB.prepare('SELECT email FROM user WHERE id = ? AND email_verified = 1')
+        .bind(data.id).first<string>('email')
+      if (isAdmin(c, data.id, verifiedEmail ?? undefined)) throw originError()
       changes = [prepare('INSERT INTO profiles (user_id, suspended) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET suspended = excluded.suspended',
         data.id, Number(data.action === 'suspend'))]
       if (data.action === 'suspend') changes.push(prepare('DELETE FROM session WHERE user_id = ?', data.id))
       break
+    }
     case 'switch':
       changes = [prepare('INSERT INTO settings (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value',
         data.id, Number(data.value))]
