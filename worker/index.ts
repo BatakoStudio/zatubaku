@@ -91,7 +91,12 @@ async function input<T extends z.ZodType>(c: RequestContext, schema: T): Promise
 
 function parse<T extends z.ZodType>(schema: T, value: unknown): z.output<T> {
   const result = schema.safeParse(value)
-  if (!result.success) throw new HTTPException(400, { message: '入力を確認してください。' })
+  if (!result.success) {
+    const message = schema === postInput
+      ? '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。'
+      : '入力を確認してください。'
+    throw new HTTPException(400, { message })
+  }
   return result.data
 }
 

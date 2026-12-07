@@ -8,6 +8,12 @@ function Notice({ text }: { text: string }) {
   return text ? <p className="form-message" role="status">{text}</p> : null
 }
 
+function completeHttpsUrl(value: string) {
+  const trimmed = value.trim()
+  if (!trimmed || /^[a-z][a-z\d+.-]*:\/\//i.test(trimmed) || trimmed.startsWith('//')) return trimmed
+  return `https://${trimmed}`
+}
+
 function useAction() {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
@@ -436,11 +442,19 @@ export function PostsPanel() {
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null
+    const publishing = submitter?.value === 'public'
+    const form = event.currentTarget
+    const body = form.elements.namedItem('body') as HTMLTextAreaElement
+    const source = form.elements.namedItem('source') as HTMLInputElement
+    body.required = publishing
+    source.required = publishing
+    source.value = completeHttpsUrl(source.value)
+    if (!form.reportValidity()) return
     const data = new FormData(event.currentTarget)
     const payload = {
       title: String(data.get('title')), body: String(data.get('body')), category: String(data.get('category')),
       tags: String(data.get('tags')).split(/[,、]/).map(tag => tag.trim()).filter(Boolean),
-      source: String(data.get('source')), status: submitter?.value ?? 'draft',
+      source: String(data.get('source')), status: publishing ? 'public' : 'draft',
     }
     void action.run(async () => {
       await api(current ? `mine/${current.id}` : 'mine', current ? 'PUT' : 'POST', payload)
@@ -455,13 +469,14 @@ export function PostsPanel() {
       {!edit && <button className="button primary" onClick={() => setEdit('new')}><Plus size={18} aria-hidden />新しい雑学</button>}
     </div>
     <Notice text={action.message} />
-    {edit ? <form className="panel form post-editor" key={current?.id ?? 'new'} onSubmit={save}>
+    {edit ? <form className="panel form post-editor" key={current?.id ?? 'new'} noValidate onSubmit={save}>
       <h2>{current ? '雑学を編集' : '雑学を投稿'}</h2>
       <label>タイトル<input name="title" required maxLength={limits.title} defaultValue={current?.title} /></label>
       <label>本文（公開時に必須）<textarea name="body" rows={7} maxLength={limits.body} defaultValue={current?.body} /></label>
       <label>カテゴリ<select name="category" defaultValue={current?.category}>{categories.map(item => <option key={item}>{item}</option>)}</select></label>
       <label>タグ（読点またはカンマで区切る。5個まで）<input name="tags" defaultValue={current?.tags.join('、')} maxLength={104} /></label>
-      <label>情報源（公開時に必須）<input name="source" type="url" placeholder="https://" maxLength={400} defaultValue={current?.source} /></label>
+      <label>情報源（公開時に必須）<input name="source" type="url" placeholder="example.com" maxLength={400} defaultValue={current?.source}
+        onBlur={event => { event.currentTarget.value = completeHttpsUrl(event.currentTarget.value) }} /></label>
       <div className="detail-actions">
         <button className="button primary" value="public" disabled={action.busy}>公開する</button>
         <button className="button secondary" value="draft" disabled={action.busy}>下書き保存</button>
