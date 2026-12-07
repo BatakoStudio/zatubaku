@@ -12,7 +12,8 @@ import { generateTrivia } from './generate'
 import { mailEnabled, sendMail } from './mail'
 import { cleanRegistration, registrationCookie, registrationGrant, registrationMailLimit, releaseRegistration, sendRegistrationCode, verifyRegistrationCode, type EmailPurpose } from './registration'
 import { fingerprint } from './fingerprint'
-import { eats, posts, reports, rightsClaims } from './schema'
+import { disclosureForPost, disclosureForUser, disclosureSnapshot } from './disclosure'
+import { eats, posts, profiles, reports, rightsClaims } from './schema'
 
 type Identity = NonNullable<Awaited<ReturnType<NonNullable<ReturnType<typeof createAuth>>['api']['getSession']>>>['user']
 type App = { Bindings: Bindings }
@@ -50,7 +51,7 @@ function isAdmin(c: RequestContext, verifiedEmail?: string) {
 async function identity(c: RequestContext, required: true): Promise<Identity>
 async function identity(c: RequestContext, required?: false): Promise<Identity | null>
 async function identity(c: RequestContext, required = false) {
-  const auth = c.req.header('Cookie') ? createAuth(c.env) : null
+  const auth = c.req.header('Cookie') ? createAuth(c.env, c.req.raw) : null
   const session = auth ? await auth.api.getSession({ headers: c.req.raw.headers }) : null
   if (session?.user.emailVerified) {
     const suspended = await c.env.DB.prepare('SELECT suspended FROM profiles WHERE user_id = ?')
@@ -167,7 +168,7 @@ app.on(['GET', 'POST'], ['/api/auth/*'], async c => {
   const path = c.req.path.slice('/api/auth/'.length)
   if (!(c.req.method === 'GET' ? authGet : authPost).has(path)) throw unavailable()
   let claim: NonNullable<Awaited<ReturnType<typeof registrationGrant>>> | undefined
-  const auth = createAuth(c.env, grant => { claim = grant })
+  const auth = createAuth(c.env, c.req.raw, grant => { claim = grant })
   if (!auth) return c.json({ error: 'ログインは現在準備中です。' }, 503)
   const managesPasskey = ['passkey/generate-register-options', 'passkey/verify-registration',
     'passkey/list-user-passkeys', 'passkey/update-passkey', 'passkey/delete-passkey'].includes(path)
@@ -182,8 +183,13 @@ app.on(['GET', 'POST'], ['/api/auth/*'], async c => {
       throw new HTTPException(403, { message: 'ログインし直してからパスキーを登録してください。' })
     }
   }
+  const deletedUser = path === 'delete-user' ? await identity(c) : null
   try {
     const response = await auth.handler(c.req.raw)
+    if (deletedUser && response.status < 400) {
+      await disclosureSnapshot(c.env.DB, c.req.raw, 'account_deleted',
+        deletedUser.id, deletedUser.email)
+    }
     if (response.ok && claim) {
       // The Better Auth response may have immutable headers.
       const result = new Response(response.body, response)
@@ -402,9 +408,16 @@ app.post('/api/mine', async c => {
   const data = await input(c, postInput, '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。')
   const now = Date.now()
   const id = crypto.randomUUID()
-  await db(c).insert(posts).values({
-    ...data, id, kind: 'member', authorId: user.id, fingerprint: await fingerprint(data.title), createdAt: now, updatedAt: now,
-  })
+  const titleFingerprint = await fingerprint(data.title)
+  await c.env.DB.batch([
+    c.env.DB.prepare(`
+      INSERT INTO posts (
+        id, author_id, kind, status, title, body, category, tags, source, fingerprint, hide_at, moderation_reason, created_at, updated_at
+      ) VALUES (?, ?, 'member', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+    `).bind(id, user.id, data.status, data.title, data.body, data.category, JSON.stringify(data.tags),
+      data.source, titleFingerprint, now, now),
+    disclosureForUser(c.env.DB, c.req.raw, 'post_created', user.id, now, id),
+  ])
   return c.json({ id }, 201)
 })
 
@@ -413,18 +426,30 @@ app.put('/api/mine/:id', async c => {
   if (!(await enabled(c.env, 'member_posts'))) throw originError()
   const id = parse(idSchema, c.req.param('id'))
   const data = await input(c, postInput, '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。')
-  // Keep the reported text and fingerprint available for moderation.
-  const result = await db(c).update(posts).set({ ...data, fingerprint: await fingerprint(data.title), updatedAt: Date.now() })
-    .where(and(eq(posts.id, id), eq(posts.authorId, user.id), or(eq(posts.status, 'draft'), eq(posts.status, 'public')),
-      isNull(posts.hideAt)))
-  if (!result.meta.changes) throw new HTTPException(409, { message: '公開制限中、または編集できない雑学です。' })
+  const now = Date.now()
+  const titleFingerprint = await fingerprint(data.title)
+  const [updated] = await c.env.DB.batch([
+    c.env.DB.prepare(`
+      UPDATE posts SET title = ?, body = ?, category = ?, tags = ?, source = ?, status = ?, fingerprint = ?, updated_at = ?
+      WHERE id = ? AND author_id = ? AND status IN ('draft', 'public') AND hide_at IS NULL
+    `).bind(data.title, data.body, data.category, JSON.stringify(data.tags), data.source, data.status,
+      titleFingerprint, now, id, user.id),
+    disclosureForPost(c.env.DB, c.req.raw, 'post_edited', user.id, id, now),
+  ])
+  if (!updated.meta.changes) throw new HTTPException(409, { message: '公開制限中、または編集できない雑学です。' })
   return c.json({ ok: true })
 })
 
 app.delete('/api/mine/:id', async c => {
   const user = await identity(c, true)
   const id = parse(idSchema, c.req.param('id'))
-  await db(c).update(posts).set({ status: 'deleted', updatedAt: Date.now() }).where(and(eq(posts.id, id), eq(posts.authorId, user.id)))
+  const now = Date.now()
+  const [updated] = await c.env.DB.batch([
+    c.env.DB.prepare('UPDATE posts SET status = ?, updated_at = ? WHERE id = ? AND author_id = ?')
+      .bind('deleted', now, id, user.id),
+    disclosureForPost(c.env.DB, c.req.raw, 'post_deleted', user.id, id, now),
+  ])
+  if (!updated.meta.changes) throw new HTTPException(409, { message: 'この雑学を削除できません。' })
   return c.json({ ok: true })
 })
 

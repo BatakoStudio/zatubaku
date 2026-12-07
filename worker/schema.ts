@@ -181,6 +181,25 @@ export const audit = sqliteTable('audit', {
   createdAt: integer('created_at').notNull(),
 })
 
+export const disclosureRecords = sqliteTable('disclosure_records', {
+  id: text('id').primaryKey(),
+  userId: text('user_id').notNull(),
+  email: text('email').notNull(),
+  ipAddress: text('ip_address'),
+  connectionPort: integer('connection_port'),
+  occurredAt: integer('occurred_at').notNull(),
+  userAgent: text('user_agent'),
+  cfRay: text('cf_ray'),
+  action: text('action', {
+    enum: ['account_registered', 'login_succeeded', 'account_recovered', 'email_changed',
+      'account_deleted', 'post_created', 'post_edited', 'post_deleted'],
+  }).notNull(),
+  postId: text('post_id'),
+}, t => [
+  index('disclosure_records_user_time').on(t.userId, t.occurredAt),
+  index('disclosure_records_post_time').on(t.postId, t.occurredAt),
+])
+
 export const aiRuns = sqliteTable('ai_runs', {
   slot: integer('slot').primaryKey(),
   source: text('source').notNull().unique(),

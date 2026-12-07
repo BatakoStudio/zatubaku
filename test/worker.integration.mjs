@@ -152,11 +152,13 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   const reader = await createLocalUser(DB, secret, 'reader-fixture')
   const staff = await createLocalUser(DB, secret, 'staff-fixture')
 
-  async function call(path, { method = 'GET', body, cookie, ip, requestOrigin = origin } = {}) {
+  async function call(path, { method = 'GET', body, cookie, ip, userAgent, cfRay, requestOrigin = origin } = {}) {
     const headers = new Headers()
     if (method !== 'GET') headers.set('Origin', requestOrigin)
     if (cookie) headers.set('Cookie', cookie)
     if (ip) headers.set('CF-Connecting-IP', ip)
+    if (userAgent) headers.set('User-Agent', userAgent)
+    if (cfRay) headers.set('CF-Ray', cfRay)
     if (body !== undefined) headers.set('Content-Type', 'application/json')
     return worker.fetch(origin + '/api/' + path, {
       method, headers, redirect: 'manual', body: body === undefined ? undefined : JSON.stringify(body),
@@ -187,18 +189,43 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.equal(redirect.origin, 'https://accounts.google.com')
   assert.equal(redirect.searchParams.get('redirect_uri'), origin + '/api/auth/callback/google')
 
-  const profile = await call('me', { method: 'PATCH', cookie: reader, body: { name: '確認用プロフィール', avatar: 'lilac' } })
-  assert.equal(profile.status, 200)
-  const { user } = await (await call('me', { cookie: reader })).json()
-  assert.equal(user.name, '確認用プロフィール')
-  assert.equal(user.avatar, 'lilac')
-
-  const created = await call('mine', { method: 'POST', cookie: writer, body: draft })
+  const created = await call('mine', {
+    method: 'POST', cookie: writer, body: draft,
+    ip: '192.0.2.41', userAgent: 'post-create-agent', cfRay: 'post-create-ray-NRT',
+  })
   assert.equal(created.status, 201)
   const { id } = await created.json()
+  const createdRecord = await DB.prepare(
+    "SELECT user_id, email, ip_address, connection_port, occurred_at, user_agent, cf_ray, action, post_id FROM disclosure_records WHERE post_id = ? AND action = 'post_created'",
+  ).bind(id).first()
+  assert.deepEqual(createdRecord, {
+    user_id: 'writer-fixture', email: 'writer-fixture@example.invalid', ip_address: '192.0.2.41',
+    connection_port: null, occurred_at: createdRecord.occurred_at, user_agent: 'post-create-agent',
+    cf_ray: 'post-create-ray-NRT', action: 'post_created', post_id: id,
+  })
+  assert.ok(Number.isInteger(createdRecord.occurred_at))
+  const missingIp = await call('mine', {
+    method: 'POST', cookie: writer, body: draft,
+  })
+  assert.equal(missingIp.status, 201)
+  const missingIpRecord = await DB.prepare(
+    "SELECT ip_address, connection_port FROM disclosure_records WHERE post_id = ?",
+  ).bind((await missingIp.json()).id).first()
+  assert.equal(missingIpRecord.connection_port, null)
+  assert.ok(missingIpRecord.ip_address === null || typeof missingIpRecord.ip_address === 'string')
   assert.equal((await call(`posts/${id}`)).status, 404)
   assert.equal((await call(`mine/${id}`, { method: 'PUT', cookie: reader, body: { ...draft, status: 'public' } })).status, 409)
-  assert.equal((await call(`mine/${id}`, { method: 'PUT', cookie: writer, body: { ...draft, status: 'public' } })).status, 200)
+  assert.equal((await call(`mine/${id}`, {
+    method: 'PUT', cookie: writer, body: { ...draft, status: 'public' },
+    ip: '2001:db8::41', userAgent: 'post-edit-agent', cfRay: 'post-edit-ray-NRT',
+  })).status, 200)
+  const editedRecord = await DB.prepare(
+    "SELECT ip_address, user_agent, cf_ray, action, post_id FROM disclosure_records WHERE post_id = ? AND action = 'post_edited'",
+  ).bind(id).first()
+  assert.deepEqual(editedRecord, {
+    ip_address: '2001:db8::41', user_agent: 'post-edit-agent', cf_ray: 'post-edit-ray-NRT',
+    action: 'post_edited', post_id: id,
+  })
   assert.equal((await call(`posts/${id}`)).status, 200)
   assert.equal((await items('feed')).some(post => post.id === id), true)
   assert.equal((await call(`history/${id}`, { method: 'PUT', cookie: reader })).status, 200)
@@ -236,15 +263,28 @@ test('the built Worker enforces access, moderation visibility, and contact form 
         provider: 'google', callbackURL: origin + '/#account', errorCallbackURL: origin + '/#account', disableRedirect: true,
       } })
       const state = new URL((await start.json()).url).searchParams.get('state')
-      return call('auth/callback/google?' + new URLSearchParams({ code, state }), { cookie: cookies(start) })
+      return call('auth/callback/google?' + new URLSearchParams({ code, state }), {
+        cookie: cookies(start), ip: profile.sub === 'google-fixture' ? '192.0.2.51' : '192.0.2.52',
+        userAgent: 'google-auth-agent', cfRay: 'google-auth-ray-NRT',
+      })
     }
     const googleUser = { sub: 'google-fixture', email: 'GOOGLE@example.invalid', email_verified: true }
     const created = await callback(googleUser)
     assert.equal(created.status, 302)
     const profile = await (await call('auth/get-session', { cookie: cookies(created) })).json()
     assert.equal(profile.user.email, 'google@example.invalid')
+    const registration = await DB.prepare(
+      "SELECT email, ip_address, user_agent, cf_ray, action FROM disclosure_records WHERE user_id = ? AND action = 'account_registered'",
+    ).bind(profile.user.id).first()
+    assert.deepEqual(registration, {
+      email: 'google@example.invalid', ip_address: '192.0.2.51', user_agent: 'google-auth-agent',
+      cf_ray: 'google-auth-ray-NRT', action: 'account_registered',
+    })
     const returned = await callback(googleUser)
     assert.equal((await (await call('auth/get-session', { cookie: cookies(returned) })).json()).user.id, profile.user.id)
+    assert.equal(await DB.prepare(
+      "SELECT COUNT(*) AS n FROM disclosure_records WHERE user_id = ? AND action = 'login_succeeded' AND ip_address = '192.0.2.51'",
+    ).bind(profile.user.id).first('n'), 1)
     const unverified = await callback({ ...googleUser, sub: 'unverified', email_verified: false })
     assert.match(unverified.headers.get('location') ?? '', /error=/)
     assert.doesNotMatch(cookies(unverified), /session_token=/)
@@ -263,8 +303,8 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   }
   const confirm = (email, code = codes.get(email)) => call('registration/verify', { method: 'POST', body: { email, code } })
   const options = cookie => call('auth/passkey/generate-register-options', { cookie })
-  const verifyPasskey = (cookie, response, createSession = true) => call('auth/passkey/verify-registration', {
-    cookie, method: 'POST', body: { response, createSession },
+  const verifyPasskey = (cookie, response, createSession = true, requestDetails = {}) => call('auth/passkey/verify-registration', {
+    cookie, method: 'POST', body: { response, createSession }, ...requestDetails,
   })
 
   await t.test('email verification avoids enumeration, limits guesses and resends, and handles delivery failure', async () => {
@@ -390,9 +430,13 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     assert.equal(await DB.prepare('SELECT id FROM user WHERE email = ?').bind(email).first(), null)
 
     const valid = await options(grant)
-    const registration = await verifyPasskey([grant, cookies(valid)].join('; '), authenticator.registration((await valid.json()).challenge))
+    const registration = await verifyPasskey([grant, cookies(valid)].join('; '),
+      authenticator.registration((await valid.json()).challenge), true,
+      { ip: '192.0.2.61', userAgent: 'registration-agent', cfRay: 'registration-ray-NRT' })
     assert.equal(registration.status, 200)
-    const credential = await registration.json()
+    const registrationBody = await registration.text()
+    assert.doesNotMatch(registrationBody, /192\.0\.2\.61|registration-agent|registration-ray-NRT/)
+    const credential = JSON.parse(registrationBody)
     const listKeys = async cookie => (await call('auth/passkey/list-user-passkeys', { cookie })).json()
     assert.equal((await listKeys(cookies(registration)))[0].name, 'Passkey 1')
     const rename = await call('auth/passkey/update-passkey', {
@@ -407,6 +451,13 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     const session = await (await call('auth/get-session', { cookie: cookies(registration) })).json()
     assert.equal(session.user.email, email)
     assert.equal(session.user.emailVerified, true)
+    assert.doesNotMatch(JSON.stringify(session), /192\.0\.2\.61|registration-agent|registration-ray-NRT/)
+    assert.deepEqual(await DB.prepare(
+      "SELECT email, ip_address, user_agent, cf_ray, action FROM disclosure_records WHERE user_id = ? AND action = 'account_registered'",
+    ).bind(session.user.id).first(), {
+      email, ip_address: '192.0.2.61', user_agent: 'registration-agent',
+      cf_ray: 'registration-ray-NRT', action: 'account_registered',
+    })
     assert.equal((await options(grant)).status, 401)
 
     const conflictingEmail = 'credential-conflict@example.invalid'
@@ -425,9 +476,16 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     const assertion = authenticator.authentication((await loginChallenge.json()).challenge)
     const login = await call('auth/passkey/verify-authentication', {
       method: 'POST', cookie: cookies(loginChallenge), body: { response: assertion },
+      ip: '2001:db8::61', userAgent: 'passkey-login-agent', cfRay: 'passkey-login-ray-NRT',
     })
     assert.equal(login.status, 200)
     assert.equal((await (await call('auth/get-session', { cookie: cookies(login) })).json()).user.id, session.user.id)
+    assert.deepEqual(await DB.prepare(
+      "SELECT email, ip_address, user_agent, cf_ray, action FROM disclosure_records WHERE user_id = ? AND action = 'login_succeeded' ORDER BY occurred_at DESC LIMIT 1",
+    ).bind(session.user.id).first(), {
+      email, ip_address: '2001:db8::61', user_agent: 'passkey-login-agent',
+      cf_ray: 'passkey-login-ray-NRT', action: 'login_succeeded',
+    })
 
     const authenticators = [
       [undefined, 'Passkey 2'],
@@ -456,8 +514,20 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     assert.equal((await call('auth/passkey/delete-passkey', {
       cookie: cookies(login), method: 'POST', body: { id: credential.id },
     })).status, 200)
-    assert.equal((await call('auth/delete-user', { cookie: cookies(login), method: 'POST', body: {} })).status, 200)
+    assert.equal((await call('auth/delete-user', {
+      cookie: cookies(login), method: 'POST', body: {},
+      ip: '192.0.2.62', userAgent: 'account-delete-agent', cfRay: 'account-delete-ray-NRT',
+    })).status, 200)
     assert.equal(await DB.prepare('SELECT id FROM user WHERE email = ?').bind(email).first(), null)
+    assert.deepEqual(await DB.prepare(
+      "SELECT email, ip_address, user_agent, cf_ray, action FROM disclosure_records WHERE user_id = ? AND action = 'account_deleted'",
+    ).bind(session.user.id).first(), {
+      email, ip_address: '192.0.2.62', user_agent: 'account-delete-agent',
+      cf_ray: 'account-delete-ray-NRT', action: 'account_deleted',
+    })
+    assert.equal(await DB.prepare(
+      "SELECT COUNT(*) AS n FROM disclosure_records WHERE user_id = ? AND action IN ('account_registered', 'login_succeeded')",
+    ).bind(session.user.id).first('n') > 0, true)
   })
 
   await t.test('recovery checks eligibility, rotates sessions and preserves the account even if notification fails', async () => {
@@ -477,7 +547,6 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     await DB.prepare('UPDATE user SET email_verified = 0 WHERE email = ?').bind(unverified).run()
     await createLocalUser(DB, secret, 'suspended-recovery')
     await DB.prepare("INSERT INTO profiles (user_id, suspended) VALUES ('suspended-recovery', 1)").run()
-    await DB.prepare("INSERT INTO profiles (user_id, avatar) VALUES (?, 'lilac')").bind(userId).run()
     const createdDraft = await call('mine', { method: 'POST', cookie: old, body: { ...draft, status: 'draft' } })
     assert.equal(createdDraft.status, 201)
     const { id: draftId } = await createdDraft.json()
@@ -519,7 +588,7 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     assert.deepEqual(checks.map(result => result.status).sort(), [200, 400])
     const grant = cookies(checks.find(result => result.ok))
     assert.deepEqual(await (await call('me', { cookie: grant })).json(), { user: null })
-    assert.equal((await call('me', { method: 'PATCH', body: { name: 'changed' }, cookie: grant })).status, 401)
+    assert.equal((await call('me', { method: 'PATCH', body: { name: 'changed' }, cookie: grant })).status, 404)
     assert.ok((await call('auth/passkey/delete-passkey', { method: 'POST', body: { id: oldKeyId }, cookie: grant })).status >= 400)
 
     const authenticator = testAuthenticator()
@@ -531,13 +600,26 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     const valid = await options(grant)
     const challenge = (await valid.json()).challenge
     const cookie = [grant, cookies(valid)].join('; ')
-    const attempts = await Promise.all([verifyPasskey(cookie, authenticator.registration(challenge)),
-      verifyPasskey(cookie, authenticator.registration(challenge))])
+    const attempts = await Promise.all([
+      verifyPasskey(cookie, authenticator.registration(challenge), true,
+        { ip: '192.0.2.81', userAgent: 'recovery-agent-a', cfRay: 'recovery-ray-a-NRT' }),
+      verifyPasskey(cookie, authenticator.registration(challenge), true,
+        { ip: '2001:db8::81', userAgent: 'recovery-agent-b', cfRay: 'recovery-ray-b-NRT' }),
+    ])
     assert.equal(attempts.filter(result => result.ok).length, 1)
     const recovered = attempts.find(result => result.ok)
+    const recoveryRecord = await DB.prepare(
+      "SELECT email, ip_address, user_agent, cf_ray, action FROM disclosure_records WHERE user_id = ? AND action = 'account_recovered'",
+    ).bind(userId).first()
+    assert.equal(recoveryRecord.email, email)
+    assert.equal(recoveryRecord.action, 'account_recovered')
+    assert.ok([
+      ['192.0.2.81', 'recovery-agent-a', 'recovery-ray-a-NRT'],
+      ['2001:db8::81', 'recovery-agent-b', 'recovery-ray-b-NRT'],
+    ].some(([ip, agent, ray]) => recoveryRecord.ip_address === ip
+      && recoveryRecord.user_agent === agent && recoveryRecord.cf_ray === ray))
     const { user } = await (await call('me', { cookie: cookies(recovered) })).json()
     assert.equal(user.id, userId)
-    assert.equal(user.avatar, 'lilac')
     assert.equal(await DB.prepare('SELECT author_id FROM posts WHERE id = ?').bind(draftId).first('author_id'), userId)
     assert.equal(await DB.prepare('SELECT post_id FROM eats WHERE user_id = ? AND post_id = ?').bind(userId, id).first('post_id'), id)
     assert.deepEqual(await (await call('me', { cookie: old })).json(), { user: null })
@@ -551,6 +633,10 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     }
     assert.match(recoveryNotices.get(email)?.text ?? '', /新しいパスキー/)
     assert.equal((await (await call('me', { cookie: cookies(recovered) })).json()).user.id, userId)
+    await DB.prepare('DELETE FROM session WHERE user_id = ?').bind(userId).run()
+    assert.equal(await DB.prepare(
+      "SELECT COUNT(*) AS n FROM disclosure_records WHERE user_id = ? AND action = 'account_recovered'",
+    ).bind(userId).first('n'), 1)
   })
 
   await t.test('concurrent removals preserve at least one Google or passkey credential', async () => {
@@ -597,4 +683,27 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: new Date() })
     assert.equal(await DB.prepare('SELECT user_id FROM registration_grants WHERE email = ?').bind(email).first(), null)
   })
+
+  assert.equal((await call(`mine/${id}`, {
+    method: 'DELETE', cookie: writer, ip: '2001:db8::42',
+    userAgent: 'post-delete-agent', cfRay: 'post-delete-ray-NRT',
+  })).status, 200)
+  assert.deepEqual(await DB.prepare(
+    "SELECT user_id, email, ip_address, user_agent, cf_ray, action, post_id FROM disclosure_records WHERE post_id = ? AND action = 'post_deleted'",
+  ).bind(id).first(), {
+    user_id: 'writer-fixture', email: 'writer-fixture@example.invalid', ip_address: '2001:db8::42',
+    user_agent: 'post-delete-agent', cf_ray: 'post-delete-ray-NRT', action: 'post_deleted', post_id: id,
+  })
+  assert.equal((await call('disclosure-records', { cookie: writer })).status, 404)
+  const adminData = await (await call('admin', { cookie: staff })).json()
+  assert.doesNotMatch(JSON.stringify(adminData), /post-create-ray|post-edit-ray|post-delete-ray/)
+  await DB.prepare("UPDATE user SET email = 'writer-updated@example.invalid' WHERE id = 'writer-fixture'").run()
+  assert.equal(await DB.prepare(
+    "SELECT email FROM disclosure_records WHERE user_id = 'writer-fixture' AND action = 'post_created'",
+  ).first('email'), 'writer-fixture@example.invalid')
+  const retained = await DB.prepare('SELECT COUNT(*) AS n FROM disclosure_records WHERE user_id = ?')
+    .bind('writer-fixture').first('n')
+  await DB.prepare('DELETE FROM session WHERE user_id = ?').bind('writer-fixture').run()
+  assert.equal(await DB.prepare('SELECT COUNT(*) AS n FROM disclosure_records WHERE user_id = ?')
+    .bind('writer-fixture').first('n'), retained)
 })

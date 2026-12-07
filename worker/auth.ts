@@ -6,6 +6,7 @@ import { passkey } from '@better-auth/passkey'
 import { drizzle } from 'drizzle-orm/d1'
 import { authSchema } from './schema'
 import { claimRecovery, claimRegistration, registrationGrant } from './registration'
+import { disclosureForUser, disclosureSnapshot, type DisclosureAction } from './disclosure'
 
 export interface Bindings {
   DB: D1Database
@@ -42,9 +43,16 @@ export async function enabled(env: Bindings, name: string, fallback = true) {
   return row === null ? fallback : row === 1
 }
 
-export function createAuth(env: Bindings, onRegistrationClaim?: (grant: NonNullable<Awaited<ReturnType<typeof registrationGrant>>>) => void) {
+export function createAuth(
+  env: Bindings,
+  request: Request,
+  onRegistrationClaim?: (grant: NonNullable<Awaited<ReturnType<typeof registrationGrant>>>) => void,
+) {
   if (!authEnabled(env)) return null
   const origin = getOrigin(env)
+  let registrationPurpose: 'registration' | 'recovery' | undefined
+  let userCreated = false
+  let previousEmail: { userId: string; email: string } | undefined
   const googleOptions = {
     clientId: env.GOOGLE_CLIENT_ID!,
     clientSecret: env.GOOGLE_CLIENT_SECRET!,
@@ -74,6 +82,7 @@ export function createAuth(env: Bindings, onRegistrationClaim?: (grant: NonNulla
     logger: { disabled: true },
     user: { deleteUser: { enabled: true } },
     session: { expiresIn: 60 * 60 * 24 * 14 },
+    advanced: { ipAddress: { ipAddressHeaders: ['cf-connecting-ip'] } },
     databaseHooks: {
       account: {
         create: {
@@ -97,11 +106,40 @@ export function createAuth(env: Bindings, onRegistrationClaim?: (grant: NonNulla
             if (!eligible) return false
             return { data: { ...session, ipAddress: null, userAgent: null } }
           },
+          after: async session => {
+            const action: DisclosureAction = registrationPurpose === 'recovery'
+              ? 'account_recovered'
+              : registrationPurpose === 'registration' || userCreated
+                ? 'account_registered'
+                : 'login_succeeded'
+            await disclosureForUser(env.DB, request, action, session.userId).run()
+          },
         },
       },
       user: {
-        create: { before: async user => user.emailVerified && await enabled(env, 'registrations')
-          ? { data: { ...user, email: user.email.toLowerCase(), name: '', image: null } } : false },
+        create: { before: async user => {
+          if (!user.emailVerified || !await enabled(env, 'registrations')) return false
+          userCreated = true
+          return { data: { ...user, email: user.email.toLowerCase(), name: '', image: null } }
+        } },
+        update: {
+          before: async (user, ctx) => {
+            previousEmail = undefined
+            if (typeof user.email !== 'string') return
+            const userId = ctx?.context.session?.user.id
+            if (!userId) return
+            const existing = await env.DB.prepare('SELECT email FROM user WHERE id = ?')
+              .bind(userId).first<string>('email')
+            if (existing && existing !== user.email) previousEmail = { userId, email: existing }
+          },
+          after: async user => {
+            const previous = previousEmail
+            previousEmail = undefined
+            if (previous && previous.userId === user.id && previous.email !== user.email) {
+              await disclosureSnapshot(env.DB, request, 'email_changed', user.id, user.email)
+            }
+          },
+        },
       },
     },
     plugins: [passkey({
@@ -133,12 +171,14 @@ export function createAuth(env: Bindings, onRegistrationClaim?: (grant: NonNulla
             if (ctx.body.name || !credentialId || !await claimRecovery(env, grant.id, grant.tokenHash, credentialId)) {
               throw new APIError('FORBIDDEN', { message: 'アカウント復旧を完了できませんでした。' })
             }
+            registrationPurpose = grant.purpose
             onRegistrationClaim(grant)
             return { name: '__zatubaku_recovery__' }
           }
           if (!await claimRegistration(env, grant.id, grant.tokenHash)) {
             throw new APIError('FORBIDDEN', { message: '新規登録を完了できませんでした。' })
           }
+          registrationPurpose = grant.purpose
           onRegistrationClaim(grant)
         },
       },
