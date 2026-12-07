@@ -12,7 +12,7 @@ import { generateTrivia } from './generate'
 import { mailEnabled, sendMail } from './mail'
 import { cleanRegistration, registrationCookie, registrationGrant, registrationMailLimit, releaseRegistration, sendRegistrationCode, verifyRegistrationCode, type EmailPurpose } from './registration'
 import { fingerprint } from './fingerprint'
-import { disclosureForPost, disclosureForUser, disclosureSnapshot } from './disclosure'
+import { deletablePost, disclosureForPost, disclosureForUser, editablePost } from './disclosure'
 import { eats, posts, profiles, reports, rightsClaims } from './schema'
 
 type Identity = NonNullable<Awaited<ReturnType<NonNullable<ReturnType<typeof createAuth>>['api']['getSession']>>>['user']
@@ -183,13 +183,8 @@ app.on(['GET', 'POST'], ['/api/auth/*'], async c => {
       throw new HTTPException(403, { message: 'ログインし直してからパスキーを登録してください。' })
     }
   }
-  const deletedUser = path === 'delete-user' ? await identity(c) : null
   try {
     const response = await auth.handler(c.req.raw)
-    if (deletedUser && response.status < 400) {
-      await disclosureSnapshot(c.env.DB, c.req.raw, 'account_deleted',
-        deletedUser.id, deletedUser.email)
-    }
     if (response.ok && claim) {
       // The Better Auth response may have immutable headers.
       const result = new Response(response.body, response)
@@ -428,13 +423,13 @@ app.put('/api/mine/:id', async c => {
   const data = await input(c, postInput, '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。')
   const now = Date.now()
   const titleFingerprint = await fingerprint(data.title)
-  const [updated] = await c.env.DB.batch([
+  const [, updated] = await c.env.DB.batch([
+    disclosureForPost(c.env.DB, c.req.raw, 'post_edited', user.id, id, now),
     c.env.DB.prepare(`
       UPDATE posts SET title = ?, body = ?, category = ?, tags = ?, source = ?, status = ?, fingerprint = ?, updated_at = ?
-      WHERE id = ? AND author_id = ? AND status IN ('draft', 'public') AND hide_at IS NULL
+      WHERE id = ? AND author_id = ? AND ${editablePost}
     `).bind(data.title, data.body, data.category, JSON.stringify(data.tags), data.source, data.status,
       titleFingerprint, now, id, user.id),
-    disclosureForPost(c.env.DB, c.req.raw, 'post_edited', user.id, id, now),
   ])
   if (!updated.meta.changes) throw new HTTPException(409, { message: '公開制限中、または編集できない雑学です。' })
   return c.json({ ok: true })
@@ -444,12 +439,16 @@ app.delete('/api/mine/:id', async c => {
   const user = await identity(c, true)
   const id = parse(idSchema, c.req.param('id'))
   const now = Date.now()
-  const [updated] = await c.env.DB.batch([
-    c.env.DB.prepare('UPDATE posts SET status = ?, updated_at = ? WHERE id = ? AND author_id = ?')
-      .bind('deleted', now, id, user.id),
+  const [, updated] = await c.env.DB.batch([
     disclosureForPost(c.env.DB, c.req.raw, 'post_deleted', user.id, id, now),
+    c.env.DB.prepare(`UPDATE posts SET status = ?, updated_at = ? WHERE id = ? AND author_id = ? AND ${deletablePost}`)
+      .bind('deleted', now, id, user.id),
   ])
-  if (!updated.meta.changes) throw new HTTPException(409, { message: 'この雑学を削除できません。' })
+  if (!updated.meta.changes) {
+    const deleted = await c.env.DB.prepare("SELECT 1 FROM posts WHERE id = ? AND author_id = ? AND status = 'deleted'")
+      .bind(id, user.id).first()
+    if (!deleted) throw new HTTPException(409, { message: 'この雑学を削除できません。' })
+  }
   return c.json({ ok: true })
 })
 

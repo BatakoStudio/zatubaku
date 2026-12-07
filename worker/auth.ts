@@ -6,7 +6,7 @@ import { passkey } from '@better-auth/passkey'
 import { drizzle } from 'drizzle-orm/d1'
 import { authSchema } from './schema'
 import { claimRecovery, claimRegistration, registrationGrant } from './registration'
-import { disclosureForUser, disclosureSnapshot, type DisclosureAction } from './disclosure'
+import { disclosureForUser } from './disclosure'
 
 export interface Bindings {
   DB: D1Database
@@ -52,7 +52,6 @@ export function createAuth(
   const origin = getOrigin(env)
   let registrationPurpose: 'registration' | 'recovery' | undefined
   let userCreated = false
-  let previousEmail: { userId: string; email: string } | undefined
   const googleOptions = {
     clientId: env.GOOGLE_CLIENT_ID!,
     clientSecret: env.GOOGLE_CLIENT_SECRET!,
@@ -80,7 +79,17 @@ export function createAuth(
     },
     emailAndPassword: { enabled: false },
     logger: { disabled: true },
-    user: { deleteUser: { enabled: true } },
+    user: { deleteUser: {
+      enabled: true,
+      beforeDelete: async user => {
+        // Existing foreign keys and triggers handle account and session cleanup.
+        // Better Auth still clears the browser session after this commit.
+        await env.DB.batch([
+          disclosureForUser(env.DB, request, 'account_deleted', user.id),
+          env.DB.prepare('DELETE FROM user WHERE id = ?').bind(user.id),
+        ])
+      },
+    } },
     session: { expiresIn: 60 * 60 * 24 * 14 },
     advanced: { ipAddress: { ipAddressHeaders: ['cf-connecting-ip'] } },
     databaseHooks: {
@@ -107,11 +116,8 @@ export function createAuth(
             return { data: { ...session, ipAddress: null, userAgent: null } }
           },
           after: async session => {
-            const action: DisclosureAction = registrationPurpose === 'recovery'
-              ? 'account_recovered'
-              : registrationPurpose === 'registration' || userCreated
-                ? 'account_registered'
-                : 'login_succeeded'
+            if (registrationPurpose === 'recovery') return
+            const action = registrationPurpose === 'registration' || userCreated ? 'account_registered' : 'login_succeeded'
             await disclosureForUser(env.DB, request, action, session.userId).run()
           },
         },
@@ -122,24 +128,6 @@ export function createAuth(
           userCreated = true
           return { data: { ...user, email: user.email.toLowerCase(), name: '', image: null } }
         } },
-        update: {
-          before: async (user, ctx) => {
-            previousEmail = undefined
-            if (typeof user.email !== 'string') return
-            const userId = ctx?.context.session?.user.id
-            if (!userId) return
-            const existing = await env.DB.prepare('SELECT email FROM user WHERE id = ?')
-              .bind(userId).first<string>('email')
-            if (existing && existing !== user.email) previousEmail = { userId, email: existing }
-          },
-          after: async user => {
-            const previous = previousEmail
-            previousEmail = undefined
-            if (previous && previous.userId === user.id && previous.email !== user.email) {
-              await disclosureSnapshot(env.DB, request, 'email_changed', user.id, user.email)
-            }
-          },
-        },
       },
     },
     plugins: [passkey({
@@ -168,7 +156,7 @@ export function createAuth(
           }
           if (grant.purpose === 'recovery') {
             const credentialId = verification.registrationInfo?.credential.id
-            if (ctx.body.name || !credentialId || !await claimRecovery(env, grant.id, grant.tokenHash, credentialId)) {
+            if (ctx.body.name || !credentialId || !await claimRecovery(env, grant.id, grant.tokenHash, credentialId, request)) {
               throw new APIError('FORBIDDEN', { message: 'アカウント復旧を完了できませんでした。' })
             }
             registrationPurpose = grant.purpose

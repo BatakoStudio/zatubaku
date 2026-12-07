@@ -514,6 +514,19 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     assert.equal((await call('auth/passkey/delete-passkey', {
       cookie: cookies(login), method: 'POST', body: { id: credential.id },
     })).status, 200)
+    await DB.prepare(`
+      CREATE TRIGGER reject_account_deletion_record BEFORE INSERT ON disclosure_records
+      WHEN NEW.action = 'account_deleted'
+      BEGIN SELECT RAISE(ABORT, 'test_disclosure_failure'); END
+    `).run()
+    try {
+      const failedDeletion = await call('auth/delete-user', { cookie: cookies(login), method: 'POST', body: {} })
+      assert.equal(failedDeletion.status, 500)
+      assert.equal(await DB.prepare('SELECT id FROM user WHERE email = ?').bind(email).first('id'), session.user.id)
+      assert.equal((await (await call('me', { cookie: cookies(login) })).json()).user.id, session.user.id)
+    } finally {
+      await DB.prepare('DROP TRIGGER reject_account_deletion_record').run()
+    }
     assert.equal((await call('auth/delete-user', {
       cookie: cookies(login), method: 'POST', body: {},
       ip: '192.0.2.62', userAgent: 'account-delete-agent', cfRay: 'account-delete-ray-NRT',
@@ -694,6 +707,10 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     user_id: 'writer-fixture', email: 'writer-fixture@example.invalid', ip_address: '2001:db8::42',
     user_agent: 'post-delete-agent', cf_ray: 'post-delete-ray-NRT', action: 'post_deleted', post_id: id,
   })
+  assert.equal((await call(`mine/${id}`, { method: 'DELETE', cookie: writer, ip: '192.0.2.99' })).status, 200)
+  assert.equal(await DB.prepare(
+    "SELECT COUNT(*) AS n FROM disclosure_records WHERE post_id = ? AND action = 'post_deleted'",
+  ).bind(id).first('n'), 1)
   assert.equal((await call('disclosure-records', { cookie: writer })).status, 404)
   const adminData = await (await call('admin', { cookie: staff })).json()
   assert.doesNotMatch(JSON.stringify(adminData), /post-create-ray|post-edit-ray|post-delete-ray/)

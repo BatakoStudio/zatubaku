@@ -1,3 +1,4 @@
+import { requestDetails } from './disclosure'
 import { createHmac, randomBytes, randomInt } from 'node:crypto'
 import { HTTPException } from 'hono/http-exception'
 import { mailEnabled, sendMail } from './mail'
@@ -188,9 +189,11 @@ export async function claimRegistration(env: Bindings, userId: string, tokenHash
   return Boolean(claimed.results.length && staged.results.length)
 }
 
-export async function claimRecovery(env: Bindings, userId: string, tokenHash: string, credentialId: string) {
+export async function claimRecovery(env: Bindings, userId: string, tokenHash: string, credentialId: string, request: Request) {
+  const { ipAddress, userAgent, cfRay } = requestDetails(request)
   return env.DB.prepare(`
-    UPDATE registration_grants SET claim = ?1, recovery_credential_id = ?2
+    UPDATE registration_grants SET claim = ?1, recovery_credential_id = ?2,
+      disclosure_id = ?6, disclosure_ip = ?7, disclosure_user_agent = ?8, disclosure_cf_ray = ?9
     WHERE user_id = ?3 AND token_hash = ?4 AND purpose = 'recovery' AND claim IS NULL
       AND completed_at IS NULL AND expires_at > ?5
       AND EXISTS (
@@ -199,7 +202,8 @@ export async function claimRecovery(env: Bindings, userId: string, tokenHash: st
           AND COALESCE(p.suspended, 0) = 0
       )
     RETURNING user_id
-  `).bind(crypto.randomUUID(), credentialId, userId, tokenHash, Date.now()).first()
+  `).bind(crypto.randomUUID(), credentialId, userId, tokenHash, Date.now(),
+    crypto.randomUUID(), ipAddress, userAgent, cfRay).first()
 }
 
 export async function releaseRegistration(env: Bindings, userId: string, tokenHash: string) {
@@ -211,7 +215,8 @@ export async function releaseRegistration(env: Bindings, userId: string, tokenHa
       )
     `).bind(userId, tokenHash),
     env.DB.prepare(`
-      UPDATE registration_grants SET claim = NULL, recovery_credential_id = NULL
+      UPDATE registration_grants SET claim = NULL, recovery_credential_id = NULL,
+        disclosure_id = NULL, disclosure_ip = NULL, disclosure_user_agent = NULL, disclosure_cf_ray = NULL
       WHERE user_id = ? AND token_hash = ? AND completed_at IS NULL
     `).bind(userId, tokenHash),
   ])

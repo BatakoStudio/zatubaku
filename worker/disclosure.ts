@@ -2,13 +2,12 @@ export type DisclosureAction =
   | 'account_registered'
   | 'login_succeeded'
   | 'account_recovered'
-  | 'email_changed'
   | 'account_deleted'
   | 'post_created'
   | 'post_edited'
   | 'post_deleted'
 
-function requestDetails(request: Request) {
+export function requestDetails(request: Request) {
   const ipAddress = request.headers.get('CF-Connecting-IP')?.trim() || null
   return {
     ipAddress: ipAddress && validIpAddress(ipAddress) ? ipAddress : null,
@@ -55,6 +54,9 @@ export function disclosureForUser(
   `).bind(crypto.randomUUID(), ipAddress, occurredAt, userAgent, cfRay, action, postId, userId)
 }
 
+export const editablePost = "status IN ('draft', 'public') AND hide_at IS NULL"
+export const deletablePost = "status != 'deleted'"
+
 export function disclosureForPost(
   database: D1Database,
   request: Request,
@@ -64,32 +66,13 @@ export function disclosureForPost(
   occurredAt: number,
 ) {
   const { ipAddress, userAgent, cfRay } = requestDetails(request)
-  const conditions = action === 'post_edited'
-    ? "p.status IN ('draft', 'public') AND p.hide_at IS NULL"
-    : "p.status = 'deleted'"
+  const conditions = action === 'post_edited' ? editablePost : deletablePost
   return database.prepare(`
     INSERT INTO disclosure_records (
       id, user_id, email, ip_address, connection_port, occurred_at, user_agent, cf_ray, action, post_id
     )
     SELECT ?, u.id, u.email, ?, NULL, ?, ?, ?, ?, p.id
     FROM user u JOIN posts p ON p.author_id = u.id
-    WHERE u.id = ? AND p.id = ? AND p.updated_at = ? AND ${conditions}
-  `).bind(crypto.randomUUID(), ipAddress, occurredAt, userAgent, cfRay, action, userId, postId, occurredAt)
-}
-
-export async function disclosureSnapshot(
-  database: D1Database,
-  request: Request,
-  action: DisclosureAction,
-  userId: string,
-  email: string,
-  occurredAt = Date.now(),
-) {
-  const { ipAddress, userAgent, cfRay } = requestDetails(request)
-  await database.prepare(`
-    INSERT INTO disclosure_records (
-      id, user_id, email, ip_address, connection_port, occurred_at, user_agent, cf_ray, action, post_id
-    ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL)
-  `).bind(crypto.randomUUID(), userId, email, ipAddress, occurredAt, userAgent, cfRay, action)
-    .run()
+    WHERE u.id = ? AND p.id = ? AND ${conditions}
+  `).bind(crypto.randomUUID(), ipAddress, occurredAt, userAgent, cfRay, action, userId, postId)
 }
