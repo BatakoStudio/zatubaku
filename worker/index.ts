@@ -66,7 +66,7 @@ async function requireAdmin(c: RequestContext) {
   return user
 }
 
-async function input<T extends z.ZodType>(c: RequestContext, schema: T): Promise<z.output<T>> {
+async function input<T extends z.ZodType>(c: RequestContext, schema: T, invalidMessage = '入力を確認してください。'): Promise<z.output<T>> {
   if (c.req.header('Content-Type')?.split(';')[0] !== 'application/json') {
     throw new HTTPException(415, { message: 'JSON データが必要です。' })
   }
@@ -86,17 +86,12 @@ async function input<T extends z.ZodType>(c: RequestContext, schema: T): Promise
   }
   let decoded: unknown
   try { decoded = JSON.parse(raw + decoder.decode()) } catch { throw new HTTPException(400, { message: '入力を確認してください。' }) }
-  return parse(schema, decoded)
+  return parse(schema, decoded, invalidMessage)
 }
 
-function parse<T extends z.ZodType>(schema: T, value: unknown): z.output<T> {
+function parse<T extends z.ZodType>(schema: T, value: unknown, invalidMessage = '入力を確認してください。'): z.output<T> {
   const result = schema.safeParse(value)
-  if (!result.success) {
-    const message = schema === postInput
-      ? '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。'
-      : '入力を確認してください。'
-    throw new HTTPException(400, { message })
-  }
+  if (!result.success) throw new HTTPException(400, { message: invalidMessage })
   return result.data
 }
 
@@ -414,7 +409,7 @@ app.get('/api/mine', async c => {
 app.post('/api/mine', async c => {
   const user = await identity(c, true)
   if (!(await enabled(c.env, 'member_posts'))) throw originError()
-  const data = await input(c, postInput)
+  const data = await input(c, postInput, '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。')
   const now = Date.now()
   const id = crypto.randomUUID()
   await db(c).insert(posts).values({
@@ -427,7 +422,7 @@ app.put('/api/mine/:id', async c => {
   const user = await identity(c, true)
   if (!(await enabled(c.env, 'member_posts'))) throw originError()
   const id = parse(idSchema, c.req.param('id'))
-  const data = await input(c, postInput)
+  const data = await input(c, postInput, '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。')
   // Keep the reported text and fingerprint available for moderation.
   const result = await db(c).update(posts).set({ ...data, fingerprint: await fingerprint(data.title), updatedAt: Date.now() })
     .where(and(eq(posts.id, id), eq(posts.authorId, user.id), or(eq(posts.status, 'draft'), eq(posts.status, 'public')),

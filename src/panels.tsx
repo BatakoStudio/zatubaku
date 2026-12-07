@@ -373,10 +373,6 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
         {Object.entries(avatarNames).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
       </select></label>
       <button className="button primary" disabled={action.busy}>保存する</button>
-      <nav className="account-links" aria-label="アカウント管理">
-        <a className="text-link auth-link" href="#mine">自分の投稿を管理</a>
-        {me.admin && <a className="text-link auth-link" href="#admin">運用管理</a>}
-      </nav>
     </form>
     <div className="panel auth-panel">
       <h2>パスキー</h2>
@@ -480,7 +476,7 @@ export function PostsPanel() {
 
   return <section className="posts-page">
     <div className="posts-heading">
-      <PageHeading icon={<Plus size={25} />} title="自分の投稿">耳で聞いても伝わる、短くて身近な雑学を投稿できます。</PageHeading>
+      <PageHeading icon={<Plus size={25} />} title="振る舞った雑学">耳で聞いても伝わる、短くて身近な雑学を投稿できます。</PageHeading>
       {!edit && <button className="button primary" onClick={() => setEdit('new')}><Plus size={18} aria-hidden />新しい雑学</button>}
     </div>
     <Notice text={action.message} />

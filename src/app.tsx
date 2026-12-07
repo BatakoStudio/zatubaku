@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Cloud, History, Plus, UserRound } from 'lucide-react'
+import { Cloud, History, NotebookPen, Plus, Settings, UserRound } from 'lucide-react'
 import { api, getGuestId, readGuestIds, saveGuestIds, type Config, type FeedResponse, type Viewer } from './client'
 import type { Card, Post } from './content'
 import { CloudStream } from './cloud-stream'
@@ -174,6 +174,12 @@ export function App() {
           <a className={route === 'history' ? 'nav-active' : ''} href="#history" aria-current={route === 'history' ? 'page' : undefined}>
             <History size={18} />お腹のなか{countLabel !== null && <span className="count-badge">{countLabel}</span>}
           </a>
+          {me && <a className={route === 'mine' ? 'nav-active' : ''} href="#mine" aria-current={route === 'mine' ? 'page' : undefined}>
+            <NotebookPen size={18} />振る舞った雑学
+          </a>}
+          {me?.admin && <a className={route === 'admin' ? 'nav-active' : ''} href="#admin" aria-current={route === 'admin' ? 'page' : undefined}>
+            <Settings size={18} />運用管理
+          </a>}
         </nav>
         <div className="header-actions">
           <a className="account-link" href="#account">
