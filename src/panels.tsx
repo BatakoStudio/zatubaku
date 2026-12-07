@@ -531,6 +531,10 @@ export function RightsPanel({ config }: { config: Config }) {
   </section>
 }
 
+const adminPostStatuses: Record<string, string> = {
+  draft: '下書き', public: '公開中', hidden: '非公開', deleted: '削除済み',
+}
+
 type AdminData = {
   posts: { id: string; title: string; body: string; source: string; kind: string; status: string; author_id: string | null; hide_at: number | null }[]
   reports: { id: string; post_id: string; reason: keyof typeof reportReasons; active: number }[]
@@ -558,11 +562,12 @@ export function AdminPanel() {
     }, '変更を保存しました。')
   }
 
-  return <section>
+  return <section className="admin-page">
     <PageHeading icon={<Settings size={24} />} title="運用管理" />
     <Notice text={action.message} />
+    {!data && action.busy && <p className="fine" role="status">運用情報を読み込んでいます…</p>}
     {data && <>
-      <div className="panel form">
+      <div className="panel form admin-panel admin-switches">
         <h2>運用スイッチ</h2>
         {Object.entries({ member_posts: 'ユーザー投稿', registrations: '新規登録', ai: 'AI下書き生成' }).map(([id, label]) => {
           const active = (data.settings.find(item => item.name === id)?.value ?? Number(id !== 'ai')) === 1
@@ -570,22 +575,7 @@ export function AdminPanel() {
             onChange={() => change('switch', id, !active)} />{label}</label>
         })}
       </div>
-      <div className="panel form">
-        <h2>投稿</h2>
-        {data.posts.map(post => <details className="admin-row" key={post.id}><summary>{post.title || '取り下げられた投稿'} · {post.kind === 'ai' ? 'AI · ' : ''}{post.status}
-          {post.hide_at && ` · 公開期限 ${new Date(post.hide_at).toLocaleString('ja-JP')}`}</summary>
-          <p className="article-body">{post.body}</p>{post.source && <Source url={post.source} />}
-          <div className="detail-actions">
-            <button className="button secondary" disabled={action.busy || post.status === 'deleted'} onClick={() => change('hide', post.id)}>非公開</button>
-            <button className="button secondary" disabled={action.busy || post.status === 'deleted' || !post.source}
-              onClick={() => change('publish', post.id)}>{post.status === 'draft' ? '公開' : '再公開・通報を解除'}</button>
-            <button className="button danger" disabled={action.busy || post.status === 'deleted'} onClick={() => setConfirmation({
-              action: 'delete', id: post.id, text: 'この投稿を削除しますか？',
-            })}>削除</button>
-          </div>
-        </details>)}
-      </div>
-      <form className="panel form" onSubmit={event => {
+      <form className="panel form admin-panel admin-account" onSubmit={event => {
         event.preventDefault()
         const values = new FormData(event.currentTarget)
         const operation = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null
@@ -599,31 +589,57 @@ export function AdminPanel() {
         <div className="detail-actions"><button className="button danger" value="suspend" disabled={action.busy}>停止</button>
           <button className="button secondary" value="restore" disabled={action.busy}>停止解除</button></div>
       </form>
-      <div className="panel form">
+      <div className="panel form admin-panel">
+        <h2>投稿</h2>
+        {!data.posts.length && <p className="fine">投稿はありません。</p>}
+        {data.posts.map(post => <details className="admin-row admin-post" key={post.id}>
+          <summary>
+            <ChevronRight size={16} aria-hidden />
+            <span className="admin-post-heading">
+              <strong>{post.title || '取り下げられた投稿'}</strong>
+              <span className="admin-post-meta">
+                <span className="admin-badge" data-status={post.status}>{adminPostStatuses[post.status] ?? post.status}</span>
+                {post.kind === 'ai' && <span>AI生成</span>}
+                {post.hide_at !== null && <span>公開期限 {new Date(post.hide_at).toLocaleString('ja-JP')}</span>}
+              </span>
+            </span>
+          </summary>
+          <p className="article-body">{post.body}</p>{post.source && <Source url={post.source} />}
+          <div className="detail-actions">
+            <button className="button secondary" disabled={action.busy || post.status === 'deleted'} onClick={() => change('hide', post.id)}>非公開</button>
+            <button className="button secondary" disabled={action.busy || post.status === 'deleted' || !post.source}
+              onClick={() => change('publish', post.id)}>{post.status === 'draft' ? '公開' : '再公開・通報を解除'}</button>
+            <button className="button danger" disabled={action.busy || post.status === 'deleted'} onClick={() => setConfirmation({
+              action: 'delete', id: post.id, text: 'この投稿を削除しますか？',
+            })}>削除</button>
+          </div>
+        </details>)}
+      </div>
+      <div className="panel form admin-panel">
         <h2>通報</h2>
-        {!data.reports.length && <p>通報はありません。</p>}
-        {data.reports.map(report => <div className="admin-row" key={report.id}>
+        {!data.reports.length && <p className="fine">通報はありません。</p>}
+        {data.reports.map(report => <div className="admin-row admin-record" key={report.id}>
           <strong>{reportReasons[report.reason]}</strong><p className="fine">投稿ID {report.post_id}</p>
           <button className="button secondary" onClick={() => change('dismiss', report.id)} disabled={action.busy || !report.active}>
             {report.active ? '通報を却下' : '対応済み'}
           </button>
         </div>)}
       </div>
-      <div className="panel form">
+      <div className="panel form admin-panel">
         <h2>権利侵害の申出</h2>
-        {!data.claims.length && <p>申出はありません。</p>}
-        {data.claims.map(claim => <div className="admin-row" key={claim.id}>
+        {!data.claims.length && <p className="fine">申出はありません。</p>}
+        {data.claims.map(claim => <div className="admin-row admin-record" key={claim.id}>
           <a className="text-link" href={claim.post_link} rel="noopener noreferrer" target="_blank">{claim.post_link}</a>
-          <p>{claim.email}</p><p className="article-body">{claim.details}</p>
+          <p className="fine">{claim.email}</p><p className="article-body">{claim.details}</p>
           <button className="button danger" disabled={action.busy} onClick={() => setConfirmation({
             action: 'close_claim', id: claim.id, text: '対応済みの申出と連絡先を削除しますか？',
           })}>対応済みにして削除</button>
         </div>)}
       </div>
-      <div className="detail-actions">
-        {offset > 0 && <button className="button secondary" onClick={() => void action.run(() => load(Math.max(0, offset - 30)))}>前のページ</button>}
-        {data.next !== null && <button className="button secondary" onClick={() => void action.run(() => load(data.next!))}>次のページ</button>}
-      </div>
+      {(offset > 0 || data.next !== null) && <div className="detail-actions admin-pagination">
+        {offset > 0 && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(() => load(Math.max(0, offset - 30)))}>前のページ</button>}
+        {data.next !== null && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(() => load(data.next!))}>次のページ</button>}
+      </div>}
     </>}
     {confirmation && <Modal title={confirmation.text} onClose={() => setConfirmation(null)}>
       <Notice text={action.message} />
