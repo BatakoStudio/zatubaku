@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { secureHeaders } from 'hono/secure-headers'
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, notExists, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne, notExists, or, sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { z } from 'zod'
 import { avatarNames, categories, limits, reportReasons } from '../src/content'
@@ -248,8 +248,11 @@ app.get('/api/feed', async c => {
     try { cursor = feedCursor.parse(JSON.parse(cursorText)) } catch { throw new HTTPException(400, { message: '無効な表示位置です。' }) }
   }
   const pivot = cursor?.pivot ?? crypto.randomUUID()
-  const allowed = and(visible(), user ? notExists(database.select({ id: eats.postId })
-    .from(eats).where(and(eq(eats.userId, user.id), eq(eats.postId, posts.id)))) : undefined)
+  const allowed = and(visible(), user ? and(
+    or(isNull(posts.authorId), ne(posts.authorId, user.id)),
+    notExists(database.select({ id: eats.postId })
+      .from(eats).where(and(eq(eats.userId, user.id), eq(eats.postId, posts.id))))
+  ) : undefined)
   const batchSize = 12
   const select = (wrapped: boolean, after: string | undefined, limit: number) =>
     database.select(cardFields).from(posts).where(and(allowed, wrapped ? lt(posts.id, pivot) : gte(posts.id, pivot),
