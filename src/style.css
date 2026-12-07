@@ -288,10 +288,26 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 .auth-enrollment { line-height: 1.65; }
 .auth-enrollment > p:not(.fine), .auth-form { text-align: start; }
 .auth-form { min-width: 0; }
-.auth-form input:not([type=checkbox]) { min-height: 48px; }
+.auth-form :is(input:not([type=checkbox]), select) { min-height: 48px; }
 .auth-enrollment .turnstile-widget { justify-self: center; }
 .auth-enrollment .turnstile-widget + p:empty { display: none; }
 .auth-enrollment .auth-alternate { font-size: .85rem; }
+
+.account-page { text-align: start; }
+.account-page .page-heading { text-align: center; }
+.account-page > .auth-panel + .auth-panel { margin-block-start: 16px; }
+.account-links { display: flex; flex-wrap: wrap; column-gap: 12px; border-top: 1px solid var(--frame); padding-top: 4px; }
+.account-links .auth-link { padding-inline: 0; font-size: .87rem; }
+.account-passkeys { list-style: none; padding: 0; }
+.account-passkeys:empty { display: none; }
+.account-passkeys li { display: grid; gap: 4px; padding-block: 12px 4px; border-top: 1px solid var(--frame); }
+.account-passkeys li:last-child { border-bottom: 1px solid var(--frame); }
+.account-passkeys li > span { font-size: .9rem; font-weight: 700; }
+.account-passkey-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.account-passkey-actions .button { width: auto; min-height: 44px; font-size: .82rem; }
+.account-session > .button.danger { color: #f4b7be; background: transparent; border-color: #855360; }
+.account-session > .button.danger:hover { background: #442836; }
+
 .history-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--frame); }
 .history-heading .page-heading { margin: 0 0 9px; }
 .history-summary {

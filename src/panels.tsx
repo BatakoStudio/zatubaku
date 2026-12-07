@@ -333,12 +333,13 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
     </div>
   </section>
 
-  return <section>
-    <PageHeading icon={<Settings size={24} />} title="アカウント">
-      プロフィールとログイン方法を管理できます。
-    </PageHeading>
+  return <section className="auth-page account-page">
+    <header className="page-heading">
+      <h1>アカウント</h1>
+      <p>プロフィールとログイン方法を管理できます。</p>
+    </header>
     <Notice text={action.message} />
-    <form key={me.id} className="panel form" onSubmit={event => {
+    <form key={me.id} className="panel auth-panel form auth-form" onSubmit={event => {
       event.preventDefault()
       const values = new FormData(event.currentTarget)
       void action.run(async () => {
@@ -352,22 +353,17 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
         {Object.entries(avatarNames).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
       </select></label>
       <button className="button primary" disabled={action.busy}>保存する</button>
-      <a className="text-link" href="#mine">自分の投稿を管理</a>
-      {me.admin && <a className="text-link" href="#admin">運用管理</a>}
+      <nav className="account-links" aria-label="アカウント管理">
+        <a className="text-link auth-link" href="#mine">自分の投稿を管理</a>
+        {me.admin && <a className="text-link auth-link" href="#admin">運用管理</a>}
+      </nav>
     </form>
-    <div className="panel form">
+    <div className="panel auth-panel">
       <h2>パスキー</h2>
-      {me.googleLinked && <button type="button" className="button secondary" disabled={action.busy || !passkeys.data?.length}
-        onClick={() => void action.run(async () => {
-          await api('me/google', 'DELETE')
-          await refreshMe()
-        }, 'Google連携を解除しました。')}>Google連携を解除</button>}
-      {((me.googleLinked && !passkeys.data?.length && !passkeys.isPending) ||
-        (!me.googleLinked && passkeys.data?.length === 1)) && <p className="fine">最後のログイン方法は削除できません。</p>}
       <p className="fine">端末に応じて、Touch ID、Face ID、端末のPIN、セキュリティキーなどを使用します。</p>
       {passkeys.isPending ? <p role="status">パスキーを確認しています…</p> : passkeys.error ? <p>パスキーを確認できませんでした。</p> : null}
-      <ul className="compact-list">{(passkeys.data ?? []).map(key => <li key={key.id}>
-        {renamingKey === key.id ? <form className="form" onSubmit={event => {
+      <ul className="account-passkeys">{(passkeys.data ?? []).map(key => <li key={key.id}>
+        {renamingKey === key.id ? <form className="form auth-form" onSubmit={event => {
           event.preventDefault()
           const name = String(new FormData(event.currentTarget).get('name') ?? '').trim()
           void action.run(async () => {
@@ -381,20 +377,29 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
           <button type="button" className="button secondary" disabled={action.busy}
             onClick={() => setRenamingKey(null)}>キャンセル</button>
         </form> : <>
-        <span>{key.name || 'パスキー'}</span>
-        <button type="button" className="button control" disabled={action.busy}
-          onClick={() => setRenamingKey(key.id)}>名前を変更</button>
-        <button className="button control" disabled={action.busy || (!me.googleLinked && passkeys.data?.length === 1)} onClick={() => void action.run(async () => {
-          requireSuccess(await auth.passkey.deletePasskey({ id: key.id }),
-            '削除できませんでした。パスキーだけでログインする場合は、少なくとも1件の登録が必要です。')
-        }, 'パスキーを削除しました。')}><Trash2 size={16} />削除</button>
+          <span>{key.name || 'パスキー'}</span>
+          <div className="account-passkey-actions">
+            <button type="button" className="button control" disabled={action.busy}
+              onClick={() => setRenamingKey(key.id)}>名前を変更</button>
+            <button type="button" className="button control" disabled={action.busy || (!me.googleLinked && passkeys.data?.length === 1)} onClick={() => void action.run(async () => {
+              requireSuccess(await auth.passkey.deletePasskey({ id: key.id }),
+                '削除できませんでした。パスキーだけでログインする場合は、少なくとも1件の登録が必要です。')
+            }, 'パスキーを削除しました。')}><Trash2 size={16} aria-hidden />削除</button>
+          </div>
         </>}
       </li>)}</ul>
       <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
         await registerPasskey('登録できませんでした。ログインし直してお試しください。')
       }, 'パスキーを登録しました。')}><Plus size={16} />パスキーを登録</button>
+      {me.googleLinked && <button type="button" className="button control" disabled={action.busy || !passkeys.data?.length}
+        onClick={() => void action.run(async () => {
+          await api('me/google', 'DELETE')
+          await refreshMe()
+        }, 'Google連携を解除しました。')}>Google連携を解除</button>}
+      {((me.googleLinked && !passkeys.data?.length && !passkeys.isPending) ||
+        (!me.googleLinked && passkeys.data?.length === 1)) && <p className="fine">最後のログイン方法は削除できません。</p>}
     </div>
-    <div className="panel form">
+    <div className="panel auth-panel account-session">
       <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
         requireSuccess(await auth.signOut(), 'ログアウトできませんでした。')
         await refreshMe()
