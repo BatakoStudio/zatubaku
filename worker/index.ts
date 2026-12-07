@@ -364,7 +364,14 @@ async function verifyTurnstile(c: RequestContext, token: string, action: string)
     signal: AbortSignal.timeout(5000),
   })
   const result = await response.json() as { success: boolean; hostname?: string; action?: string }
-  if (!response.ok || !result.success || result.hostname !== getOrigin(c.env).hostname || result.action !== action) throw originError()
+  if (!response.ok || !result.success) throw originError()
+  // Cloudflare's dummy keys return example.com and omit the action.
+  const localDummyResponse = import.meta.env?.DEV
+    && c.env.TURNSTILE_SITE_KEY === '1x00000000000000000000AA'
+    && c.env.TURNSTILE_SECRET === '1x0000000000000000000000000000000AA'
+    && token === 'XXXX.DUMMY.TOKEN.XXXX'
+    && result.hostname === 'example.com' && result.action === undefined
+  if (!localDummyResponse && (result.hostname !== getOrigin(c.env).hostname || result.action !== action)) throw originError()
 }
 
 app.post('/api/rights', async c => {
