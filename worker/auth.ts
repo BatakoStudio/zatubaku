@@ -63,7 +63,7 @@ export function createAuth(env: Bindings, onRegistrationClaim?: (grant: NonNulla
         getUserInfo: async tokens => {
           const info = await googleProvider.getUserInfo(tokens)
           if (info?.user.emailVerified !== true || !info.user.email) return null
-          return { ...info, user: { ...info.user, email: info.user.email.toLowerCase(), name: 'ザツバクの仲間' } }
+          return { ...info, user: { ...info.user, email: info.user.email.toLowerCase(), name: '' } }
         },
       },
     } : {},
@@ -102,7 +102,7 @@ export function createAuth(env: Bindings, onRegistrationClaim?: (grant: NonNulla
       },
       user: {
         create: { before: async user => user.emailVerified && await enabled(env, 'registrations')
-          ? { data: { ...user, email: user.email.toLowerCase(), image: null } } : false },
+          ? { data: { ...user, email: user.email.toLowerCase(), name: '', image: null } } : false },
       },
     },
     plugins: [passkey({

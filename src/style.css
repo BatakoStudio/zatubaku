@@ -51,9 +51,6 @@ html:has(.home) { overflow: hidden; overscroll-behavior: none; }
 .count-badge { background: var(--soft-strong); color: var(--ink); border-radius: 20px; padding: 1px 6px; font-size: .7rem; }
 .account-link { color: var(--ink); }
 .icon-button:hover { background: var(--soft); }
-.profile-avatar { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: var(--mint); }
-.profile-avatar.lilac { background: var(--lilac); }
-.profile-avatar.peach { background: var(--peach); }
 .icon-button { line-height: 1; border-radius: 12px; min-width: 40px; min-height: 40px; display: inline-grid; place-items: center; }
 
 .home {

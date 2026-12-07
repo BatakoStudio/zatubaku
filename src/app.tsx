@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Cloud, History, NotebookPen, Plus, Settings, UserRound } from 'lucide-react'
+import { Cloud, Ghost, History, NotebookPen, Plus, Settings } from 'lucide-react'
 import { api, getGuestId, readGuestIds, saveGuestIds, type Config, type FeedResponse, type Viewer } from './client'
 import type { Card, Post } from './content'
 import { CloudStream } from './cloud-stream'
-import { BellyContours, Landscape, StarField } from './ui'
+import { BakuProfile, BellyContours, Landscape, StarField } from './ui'
 import { AccountPanel, AdminPanel, Detail, HistoryPanel, Policies, PostsPanel, RegistrationPanel, RightsPanel } from './panels'
 
 const guestConfig: Config = { auth: false, google: false, emailRegistration: false, recovery: false, turnstile: '' }
@@ -183,7 +183,7 @@ export function App() {
         </nav>
         <div className="header-actions">
           <a className="account-link" href="#account">
-            {me ? <span className={`profile-avatar ${me.avatar}`}><img src="/baku.svg" alt="" width="23" height="16" /></span> : <UserRound size={17} />}
+            {me ? <BakuProfile size={20} aria-hidden /> : <Ghost size={20} aria-hidden />}
             <span>{me ? 'アカウント' : 'ログイン'}</span>
           </a>
         </div>

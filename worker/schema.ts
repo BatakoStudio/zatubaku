@@ -85,7 +85,6 @@ export const passkeyProviderNames = sqliteView('passkey_provider_names', {
 
 export const profiles = sqliteTable('profiles', {
   userId: text('user_id').primaryKey().references(() => user.id, { onDelete: 'cascade' }),
-  avatar: text('avatar').notNull().default('mint'),
   suspended: integer('suspended', { mode: 'boolean' }).notNull().default(false),
 })
 

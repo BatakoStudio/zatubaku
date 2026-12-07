@@ -4,14 +4,14 @@ import { secureHeaders } from 'hono/secure-headers'
 import { and, asc, desc, eq, gt, gte, getTableColumns, inArray, isNull, lt, ne, notExists, or, sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { z } from 'zod'
-import { avatarNames, categories, limits, reportReasons } from '../src/content'
+import { categories, limits, reportReasons } from '../src/content'
 import { cardFields, publicFields, visible } from './access'
 import { authEnabled, createAuth, enabled, getOrigin, googleEnabled, type Bindings } from './auth'
 import { generateTrivia } from './generate'
 import { mailEnabled, sendMail } from './mail'
 import { cleanRegistration, registrationCookie, registrationGrant, registrationMailLimit, releaseRegistration, sendRegistrationCode, verifyRegistrationCode, type EmailPurpose } from './registration'
 import { fingerprint } from './fingerprint'
-import { eats, posts, profiles, reports, rightsClaims } from './schema'
+import { eats, posts, reports, rightsClaims } from './schema'
 
 type Identity = NonNullable<Awaited<ReturnType<NonNullable<ReturnType<typeof createAuth>>['api']['getSession']>>>['user']
 type App = { Bindings: Bindings }
@@ -210,10 +210,9 @@ app.on(['GET', 'POST'], ['/api/auth/*'], async c => {
 app.get('/api/me', async c => {
   const user = await identity(c)
   if (!user) return c.json({ user: null })
-  const [profile] = await db(c).select({ avatar: profiles.avatar }).from(profiles).where(eq(profiles.userId, user.id))
   const google = await c.env.DB.prepare("SELECT 1 FROM account WHERE user_id = ? AND provider_id = 'google'")
     .bind(user.id).first()
-  return c.json({ user: { id: user.id, name: user.name, avatar: profile?.avatar ?? 'mint',
+  return c.json({ user: { id: user.id,
     admin: isAdmin(c, user.id, user.email), googleLinked: Boolean(google) } })
 })
 
@@ -225,17 +224,6 @@ app.delete('/api/me/google', async c => {
     RETURNING id
   `).bind(user.id).first()
   if (!removed) throw new HTTPException(409, { message: 'Google連携を解除するには、パスキーを1件以上登録してください。' })
-  return c.json({ ok: true })
-})
-
-app.patch('/api/me', async c => {
-  const user = await identity(c, true)
-  const data = await input(c, z.object({ name: z.string().trim().min(1).max(30), avatar: z.enum(Object.keys(avatarNames)) }))
-  const now = Date.now()
-  await c.env.DB.batch([
-    c.env.DB.prepare('UPDATE user SET name = ?, updated_at = ? WHERE id = ?').bind(data.name, now, user.id),
-    c.env.DB.prepare('INSERT INTO profiles (user_id, avatar) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET avatar = excluded.avatar').bind(user.id, data.avatar),
-  ])
   return c.json({ ok: true })
 })
 

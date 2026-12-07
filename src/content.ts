@@ -10,7 +10,6 @@ export const reportReasons = {
   other: 'その他',
 } as const
 
-export const avatarNames = { mint: 'ミント', lilac: 'すみれ', peach: 'もも' } as const
 
 export const limits = { title: 70, body: 1200, tags: 5, reportAgeHours: 24 }
 

@@ -180,7 +180,7 @@ export async function claimRegistration(env: Bindings, userId: string, tokenHash
     `).bind(now, userId, claim, tokenHash),
     env.DB.prepare(`
       INSERT INTO user (id, name, email, email_verified, created_at, updated_at)
-      SELECT user_id, 'ザツバクの仲間', email, 1, ?1, ?1
+      SELECT user_id, '', email, 1, ?1, ?1
       FROM registration_grants WHERE user_id = ?2 AND claim = ?3
       RETURNING id
     `).bind(now, userId, claim),

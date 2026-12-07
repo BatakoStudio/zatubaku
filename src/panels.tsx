@@ -1,8 +1,8 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowLeft, ArrowUpRight, ChevronRight, Cloud, createLucideIcon, ExternalLink, Fingerprint, Flag, Ghost, History, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
+import { ArrowLeft, ArrowUpRight, ChevronRight, Cloud, ExternalLink, Fingerprint, Flag, Ghost, History, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
 import { api, auth, type Config, type Viewer } from './client'
-import { avatarNames, categories, limits, reportReasons, type Card, type OwnPost, type Post } from './content'
-import { BiteIcon, Category, CloudShape, Modal, ReleasedCloud, Turnstile } from './ui'
+import { categories, limits, reportReasons, type Card, type OwnPost, type Post } from './content'
+import { BakuProfile, BiteIcon, Category, CloudShape, Modal, ReleasedCloud, Turnstile } from './ui'
 
 function Notice({ text }: { text: string }) {
   return text ? <p className="form-message" role="status">{text}</p> : null
@@ -44,10 +44,6 @@ function Source({ url }: { url: string }) {
   </a>
 }
 
-const BakuProfile = createLucideIcon('BakuProfile', [
-  ['path', { d: 'M4 19v-4a7 7 0 0 1 3-5.7L6.5 7a2 2 0 0 1 3.8-1.2l.8 2.2h1a6 6 0 0 1 5.6 3.8l1.2 3.1a2 2 0 0 0 2 1.1 2 2 0 0 1-.4 4h-2.6a6 6 0 0 1-4.6-2.1L12 16', key: 'outline' }],
-  ['path', { d: 'M13.5 12h.01', key: 'eye' }],
-])
 
 type PostDetail = Post & { canReport: boolean; biteCounts: { named: number; anonymous: number } }
 
@@ -356,24 +352,9 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
   return <section className="auth-page account-page">
     <header className="page-heading">
       <h1>アカウント</h1>
-      <p>プロフィールとログイン方法を管理できます。</p>
+      <p>ログイン方法を管理できます。</p>
     </header>
     <Notice text={action.message} />
-    <form key={me.id} className="panel auth-panel form auth-form" onSubmit={event => {
-      event.preventDefault()
-      const values = new FormData(event.currentTarget)
-      void action.run(async () => {
-        await api('me', 'PATCH', { name: values.get('name'), avatar: values.get('avatar') })
-        await refreshMe()
-      }, 'プロフィールを保存しました。')
-    }}>
-      <h2>プロフィール</h2>
-      <label>表示名<input name="name" defaultValue={me.name} maxLength={30} required /></label>
-      <label>プロフィール画像<select name="avatar" defaultValue={me.avatar}>
-        {Object.entries(avatarNames).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
-      </select></label>
-      <button className="button primary" disabled={action.busy}>保存する</button>
-    </form>
     <div className="panel auth-panel">
       <h2>パスキー</h2>
       <p className="fine">端末に応じて、Touch ID、Face ID、端末のPIN、セキュリティキーなどを使用します。</p>
@@ -424,7 +405,7 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
       <button className="button danger" onClick={() => setConfirmDelete(true)}>アカウントの削除</button>
     </div>
     {confirmDelete && <Modal title="アカウントを削除しますか？" onClose={() => setConfirmDelete(false)}>
-      <p>プロフィール、ログイン情報、食べた履歴を削除し、投稿は取り下げます。この操作は取り消せません。</p>
+      <p>ログイン情報、食べた履歴を削除し、投稿は取り下げます。この操作は取り消せません。</p>
       <Notice text={action.message} />
       <button className="button danger" disabled={action.busy} onClick={() => void action.run(async () => {
         requireSuccess(await auth.deleteUser(), '削除できませんでした。ログインし直してお試しください。')

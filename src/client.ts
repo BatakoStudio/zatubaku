@@ -6,8 +6,6 @@ export const auth = createAuthClient({ plugins: [passkeyClient()] })
 
 export interface Viewer {
   id: string
-  name: string
-  avatar: string
   admin: boolean
   googleLinked: boolean
 }
