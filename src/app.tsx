@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Cloud, History, Plus, UserRound } from 'lucide-react'
-import { api, readGuestIds, saveGuestIds, type Config, type FeedResponse, type Viewer } from './client'
+import { api, getGuestId, readGuestIds, saveGuestIds, type Config, type FeedResponse, type Viewer } from './client'
 import type { Card, Post } from './content'
 import { CloudStream } from './cloud-stream'
 import { BellyContours, Landscape, StarField } from './ui'
@@ -83,7 +83,7 @@ export function App() {
     if (!viewer || !guest.length) return
     let active = true
     const ids = guest.slice(0, 50)
-    void api('history/import', 'POST', { ids }).then(() => {
+    void api('history/import', 'POST', { ids, guestId: getGuestId() }).then(() => {
       if (!active) return
       const imported = new Set(ids)
       const remaining = [...new Set([...guest, ...readGuestIds()])].filter(id => !imported.has(id))
@@ -125,7 +125,7 @@ export function App() {
       await api(`history/${post.id}`, 'PUT')
       setEaten(previous => [...previous, post.id])
     } else {
-      await api<Post>(`posts/${post.id}`)
+      await api(`guest-bites/${post.id}`, 'PUT', { guestId: getGuestId() })
       saved = updateGuest([...new Set([post.id, ...guest])])
     }
     if (saved) setNotice('ぱくっ！ 雑学がお腹のなかに入りました。')
@@ -141,7 +141,10 @@ export function App() {
     if (me) {
       await api(`history/${post.id}`, 'DELETE')
       setEaten(previous => previous.filter(id => id !== post.id))
-    } else saved = updateGuest(guest.filter(id => id !== post.id))
+    } else {
+      await api(`guest-bites/${post.id}`, 'DELETE', { guestId: getGuestId() })
+      saved = updateGuest(guest.filter(id => id !== post.id))
+    }
     setFeed(previous => [post, ...previous.filter(item => item.id !== post.id)])
     if (saved) setNotice('雑学が空に浮かびました。')
   }

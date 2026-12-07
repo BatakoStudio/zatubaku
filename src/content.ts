@@ -31,4 +31,5 @@ export interface OwnPost extends Post {
   status: 'draft' | 'public' | 'hidden' | 'deleted'
   hideAt: number | null
   moderationReason: string | null
+  biteCounts: { named: number; anonymous: number }
 }

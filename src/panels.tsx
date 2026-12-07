@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowLeft, ArrowUpRight, ChevronRight, Cloud, ExternalLink, Fingerprint, Flag, History, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
+import { ArrowLeft, ArrowUpRight, ChevronRight, Cloud, createLucideIcon, ExternalLink, Fingerprint, Flag, Ghost, History, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
 import { api, auth, type Config, type Viewer } from './client'
 import { avatarNames, categories, limits, reportReasons, type Card, type OwnPost, type Post } from './content'
 import { BiteIcon, Category, CloudShape, Modal, ReleasedCloud, Turnstile } from './ui'
@@ -44,11 +44,25 @@ function Source({ url }: { url: string }) {
   </a>
 }
 
+const BakuProfile = createLucideIcon('BakuProfile', [
+  ['path', { d: 'M4 19v-4a7 7 0 0 1 3-5.7L6.5 7a2 2 0 0 1 3.8-1.2l.8 2.2h1a6 6 0 0 1 5.6 3.8l1.2 3.1a2 2 0 0 0 2 1.1 2 2 0 0 1-.4 4h-2.6a6 6 0 0 1-4.6-2.1L12 16', key: 'outline' }],
+  ['path', { d: 'M13.5 12h.01', key: 'eye' }],
+])
+
+type PostDetail = Post & { canReport: boolean; biteCounts: { named: number; anonymous: number } }
+
+function BiteCounts({ named, anonymous }: { named: number; anonymous: number }) {
+  return <div className="bite-counts">
+    <span title="名のあるパクつき"><BakuProfile size={16} aria-hidden /><span className="sr-only">名のあるパクつき </span>{named}</span>
+    <span title="名もなきパクつき"><Ghost size={16} aria-hidden /><span className="sr-only">名もなきパクつき </span>{anonymous}</span>
+  </div>
+}
+
 export function Detail({ id, history, me, config, fullPage = false, onClose, onEat, onUneat }: {
   id: string; history: boolean; me: Viewer | null; config: Config; fullPage?: boolean;
   onClose: () => void; onEat: (post: Post) => Promise<void>; onUneat: (post: Post) => Promise<void>;
 }) {
-  const [post, setPost] = useState<Post & { canReport: boolean }>()
+  const [post, setPost] = useState<PostDetail>()
   const [error, setError] = useState('')
   const [reporting, setReporting] = useState(false)
   const [reported, setReported] = useState(false)
@@ -59,7 +73,7 @@ export function Detail({ id, history, me, config, fullPage = false, onClose, onE
   const action = useAction()
   useEffect(() => {
     let active = true
-    void api<Post & { canReport: boolean }>('posts/' + encodeURIComponent(id)).then(data => { if (active) setPost(data) })
+    void api<PostDetail>('posts/' + encodeURIComponent(id)).then(data => { if (active) setPost(data) })
       .catch((error: Error) => { if (active) setError(error.message) })
     return () => { active = false }
   }, [id, me?.id])
@@ -77,6 +91,7 @@ export function Detail({ id, history, me, config, fullPage = false, onClose, onE
       <div className="detail-meta"><Category name={post.category} />
         <span>{post.kind === 'ai' ? 'AI生成 · Zatubaku公式' : post.kind === 'official' ? 'Zatubaku公式' : 'ユーザー投稿'}</span>
       </div>
+      <BiteCounts {...post.biteCounts} />
       <p className="article-body" id={fullPage ? 'trivia-body' : undefined}>{post.body}</p>
       {post.tags.length > 0 && <p className="tags">{post.tags.map((tag, index) => <span key={index}>#{tag}</span>)}</p>}
       {post.source && <Source url={post.source} />}
@@ -491,6 +506,7 @@ export function PostsPanel() {
             <span>{moderated ? '非公開' : post.status === 'draft' ? '下書き' : '公開中'}</span>
           </div>
           <h2>{post.title}</h2>
+          <BiteCounts {...post.biteCounts} />
           {post.moderationReason && <p className="fine">{post.moderationReason}
             {!moderated && post.hideAt ? ` · 非公開予定 ${new Date(post.hideAt).toLocaleString('ja-JP')}` : ''}</p>}
           <div className="detail-actions">

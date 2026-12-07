@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { secureHeaders } from 'hono/secure-headers'
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne, notExists, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, gte, getTableColumns, inArray, isNull, lt, ne, notExists, or, sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { z } from 'zod'
 import { avatarNames, categories, limits, reportReasons } from '../src/content'
@@ -291,7 +291,11 @@ app.get('/api/posts/:id', async c => {
       .bind(user.id, post.id).first()
     canReport = !previous
   }
-  return c.json({ ...post, canReport })
+  const biteCounts = await c.env.DB.prepare(`
+    SELECT (SELECT count(*) FROM eats WHERE post_id = ?) AS named,
+           (SELECT count(*) FROM guest_eats WHERE post_id = ?) AS anonymous
+  `).bind(post.id, post.id).first<{ named: number; anonymous: number }>()
+  return c.json({ ...post, canReport, biteCounts })
 })
 
 app.post('/api/guest-history', async c => {
@@ -300,6 +304,35 @@ app.post('/api/guest-history', async c => {
   const items = await db(c).select(cardFields).from(posts).where(and(inArray(posts.id, ids), visible()))
   return c.json({ items })
 })
+
+// Store only a digest of the random browser credential.
+async function guestKey(guestId: string) {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(guestId))
+  return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+for (const method of ['PUT', 'DELETE'] as const) {
+  app.on(method, '/api/guest-bites/:id', async c => {
+    if (await identity(c)) throw new HTTPException(409, { message: 'ログイン状態が変わりました。画面を開き直してください。' })
+    const id = parse(idSchema, c.req.param('id'))
+    const { guestId } = await input(c, z.object({ guestId: z.uuidv4() }))
+    const key = await guestKey(guestId)
+    if (method === 'DELETE') {
+      await c.env.DB.prepare('DELETE FROM guest_eats WHERE guest_key = ? AND post_id = ?').bind(key, id).run()
+    } else {
+      const now = Date.now()
+      const result = await c.env.DB.prepare(`
+        INSERT OR IGNORE INTO guest_eats (guest_key, post_id)
+        SELECT ?, id FROM posts WHERE id = ? AND status = 'public' AND (hide_at IS NULL OR hide_at > ?)
+      `).bind(key, id, now).run()
+      if (!result.meta.changes) {
+        const [post] = await db(c).select({ id: posts.id }).from(posts).where(and(eq(posts.id, id), visible()))
+        if (!post) throw unavailable()
+      }
+    }
+    return c.json({ ok: true })
+  })
+}
 
 const historyCursor = z.object({ at: z.number().int(), id: idSchema })
 app.get('/api/history', async c => {
@@ -343,22 +376,38 @@ app.delete('/api/history/:id', async c => {
 
 app.post('/api/history/import', async c => {
   const user = await identity(c, true)
-  const { ids } = await input(c, z.object({ ids: z.array(idSchema).min(1).max(50) }))
+  const { ids, guestId } = await input(c, z.object({ ids: z.array(idSchema).min(1).max(50), guestId: z.uuidv4().optional() }))
   const now = Date.now()
-  await c.env.DB.prepare(
+  const placeholders = ids.map(() => '?').join(',')
+  const insert = c.env.DB.prepare(
     `INSERT OR IGNORE INTO eats (user_id, post_id, created_at)
      SELECT ?, id, ? FROM posts WHERE status = 'public' AND (hide_at IS NULL OR hide_at > ?)
-     AND id IN (${ids.map(() => '?').join(',')})`,
-  ).bind(user.id, now, now, ...ids).run()
+     AND id IN (${placeholders})`,
+  ).bind(user.id, now, now, ...ids)
+  if (guestId) {
+    await c.env.DB.batch([insert, c.env.DB.prepare(
+      `DELETE FROM guest_eats WHERE guest_key = ? AND post_id IN (${placeholders})
+       AND post_id IN (SELECT post_id FROM eats WHERE user_id = ?)`,
+    ).bind(await guestKey(guestId), ...ids, user.id)])
+  } else {
+    await insert.run()
+  }
   return c.json({ ok: true })
 })
 
 app.get('/api/mine', async c => {
   const user = await identity(c, true)
   const offset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('offset') || '0')
-  const rows = await db(c).select().from(posts).where(and(eq(posts.authorId, user.id), sql`${posts.status} != 'deleted'`))
+  const rows = await db(c).select({
+    ...getTableColumns(posts),
+    namedBites: sql<number>`(SELECT count(*) FROM eats WHERE eats.post_id = ${posts.id})`,
+    anonymousBites: sql<number>`(SELECT count(*) FROM guest_eats WHERE guest_eats.post_id = ${posts.id})`,
+  }).from(posts).where(and(eq(posts.authorId, user.id), sql`${posts.status} != 'deleted'`))
     .orderBy(desc(posts.createdAt), asc(posts.id)).limit(31).offset(offset)
-  return c.json({ items: rows.slice(0, 30), next: rows.length > 30 ? offset + 30 : null })
+  const items = rows.slice(0, 30).map(({ namedBites, anonymousBites, ...post }) => ({
+    ...post, biteCounts: { named: namedBites, anonymous: anonymousBites },
+  }))
+  return c.json({ items, next: rows.length > 30 ? offset + 30 : null })
 })
 
 

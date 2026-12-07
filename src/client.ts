@@ -33,6 +33,24 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
   return response.json() as Promise<T>
 }
 
+let guestId: string | undefined
+
+export function getGuestId() {
+  if (guestId) return guestId
+  const key = 'zatubaku-guest-id'
+  try {
+    const saved = localStorage.getItem(key)
+    if (saved && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(saved)) return saved
+    guestId = crypto.randomUUID()
+    localStorage.setItem(key, guestId)
+    const savedId = guestId
+    guestId = undefined
+    return savedId
+  } catch {
+    return guestId ??= crypto.randomUUID()
+  }
+}
+
 export function readGuestIds(): string[] {
   try {
     const value: unknown = JSON.parse(localStorage.getItem('zatubaku-eaten') || '[]')

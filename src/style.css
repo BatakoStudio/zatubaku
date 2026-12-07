@@ -412,6 +412,8 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 .modal-content h2 { padding-right: 34px; font-size: clamp(1.25rem, 4vw, 1.65rem); line-height: 1.55; margin-bottom: 12px; }
 .modal-close { position: absolute; top: 14px; right: 13px; }
 .detail-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; font-size: .75rem; color: var(--muted); }
+.bite-counts { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-top: 10px; color: var(--muted); font-size: .82rem; }
+.bite-counts > span { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
 .article-body { white-space: pre-wrap; line-height: 1.9; margin: 15px 0; overflow-wrap: anywhere; }
 .tags { display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: .75rem; }
 .source { display: flex; width: fit-content; flex-wrap: wrap; gap: 6px; align-items: center; color: var(--accent); font-weight: 720; font-size: .81rem; margin: 13px 0; }

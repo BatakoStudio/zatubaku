@@ -114,7 +114,12 @@ export const eats = sqliteTable('eats', {
   userId: text('user_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
   postId: text('post_id').notNull().references(() => posts.id, { onDelete: 'cascade' }),
   createdAt: integer('created_at').notNull(),
-}, t => [primaryKey({ columns: [t.userId, t.postId] }), index('eats_history').on(t.userId, t.createdAt)])
+}, t => [primaryKey({ columns: [t.userId, t.postId] }), index('eats_history').on(t.userId, t.createdAt), index('eats_post').on(t.postId)])
+
+export const guestEats = sqliteTable('guest_eats', {
+  guestKey: text('guest_key').notNull(),
+  postId: text('post_id').notNull().references(() => posts.id, { onDelete: 'cascade' }),
+}, t => [primaryKey({ columns: [t.guestKey, t.postId] }), index('guest_eats_post').on(t.postId)])
 
 export const reports = sqliteTable('reports', {
   id: text('id').primaryKey(),
