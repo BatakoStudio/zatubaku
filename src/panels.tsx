@@ -568,11 +568,19 @@ export function AdminPanel() {
     {!data && action.busy && <p className="fine" role="status">運用情報を読み込んでいます…</p>}
     {data && <>
       <div className="panel form admin-panel admin-switches">
-        <h2>運用スイッチ</h2>
-        {Object.entries({ member_posts: 'ユーザー投稿', registrations: '新規登録', ai: 'AI下書き生成' }).map(([id, label]) => {
+        <h2>機能の利用設定</h2>
+        {[
+          ['member_posts', 'ユーザー投稿', 'ユーザーからの雑学投稿を受け付けます。'],
+          ['registrations', 'メールでの新規登録', 'メールアドレスを使ったアカウント登録を受け付けます。'],
+          ['ai', 'AI下書き生成', 'AIによる雑学の下書き作成を行います。'],
+        ].map(([id, label, description]) => {
           const active = (data.settings.find(item => item.name === id)?.value ?? Number(id !== 'ai')) === 1
-          return <label className="switch-row" key={id}><input type="checkbox" checked={active} disabled={action.busy}
-            onChange={() => change('switch', id, !active)} />{label}</label>
+          return <label className="switch-row" key={id}>
+            <input type="checkbox" checked={active} disabled={action.busy}
+              onChange={() => change('switch', id, !active)} />
+            <span className="switch-copy"><strong>{label}</strong><small>{description}</small></span>
+            <span className="switch-track" aria-hidden="true" />
+          </label>
         })}
       </div>
       <form className="panel form admin-panel admin-account" onSubmit={event => {
