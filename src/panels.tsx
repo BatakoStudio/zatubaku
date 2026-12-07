@@ -194,7 +194,7 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
   const passkeys = auth.useListPasskeys()
   const [confirmDelete, setConfirmDelete] = useState(false)
   return <section>
-    <PageHeading icon={<Settings size={24} />} title={me ? 'アカウント' : 'ログイン'}>
+    <PageHeading icon={<Settings size={24} />} title={me ? 'アカウント' : 'ログイン・新規登録'}>
       {me ? 'プロフィールとログイン方法を管理できます。' : '履歴を保存したり、自分の知っている雑学を投稿したりできます。'}
     </PageHeading>
     <Notice text={action.message} />
@@ -202,7 +202,7 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
       {config.google && <button className="button primary" disabled={action.busy} onClick={() => void action.run(async () => {
         requireSuccess(await auth.signIn.social({ provider: 'google', callbackURL: '/#account', errorCallbackURL: '/#account' }),
           'Google ログインを開始できませんでした。')
-      })}><LogIn size={18} />Google でログイン・登録</button>}
+      })}><LogIn size={18} />Googleで続ける</button>}
       {config.auth && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
         requireSuccess(await auth.signIn.passkey(), 'パスキーでログインできませんでした。')
         await refreshMe()
