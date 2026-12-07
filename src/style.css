@@ -319,8 +319,7 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 }
 .history-heading { align-items: center; }
 .history-heading .page-heading, .posts-heading .page-heading { margin: 0; }
-.history-tools { display: flex; justify-content: flex-end; }
-.history-tools .button, .posts-heading .button { min-height: 44px; }
+.posts-heading .button { min-height: 44px; }
 .history-summary {
   --cloud-highlight: #f9f2ff; --cloud-base: #cfbbec;
   position: relative; isolation: isolate; width: 155px; min-height: 105px; display: grid;

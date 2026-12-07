@@ -79,6 +79,23 @@ export function App() {
   }, [eaten, guest, me])
 
   const viewer = me === undefined ? undefined : me?.id ?? null
+  useEffect(() => {
+    if (!viewer || !guest.length) return
+    let active = true
+    const ids = guest.slice(0, 50)
+    void api('history/import', 'POST', { ids }).then(() => {
+      if (!active) return
+      const imported = new Set(ids)
+      const remaining = [...new Set([...guest, ...readGuestIds()])].filter(id => !imported.has(id))
+      saveGuestIds(remaining)
+      setGuest(remaining)
+      setEaten(previous => [...new Set([...previous, ...ids])])
+    }).catch(() => {
+      if (active) setNotice('端末の履歴を取り込めませんでした。ページを開き直すと再試行します。')
+    })
+    return () => { active = false }
+  }, [viewer, guest])
+
   const loadedFor = useRef<string | null | undefined>(undefined)
   useEffect(() => {
     if (route !== 'sky') { loadedFor.current = undefined; return }
@@ -127,15 +144,6 @@ export function App() {
     } else saved = updateGuest(guest.filter(id => id !== post.id))
     setFeed(previous => [post, ...previous.filter(item => item.id !== post.id)])
     if (saved) setNotice('雑学が空に浮かびました。')
-  }
-
-  async function importGuest() {
-    const ids = guest.slice(0, 50)
-    if (!ids.length) return
-    await api('history/import', 'POST', { ids })
-    updateGuest(guest.filter(id => !ids.includes(id)))
-    setEaten(previous => [...new Set([...previous, ...ids])])
-    setNotice('端末の履歴を登録しました。')
   }
 
   function closePeek() {
@@ -195,7 +203,7 @@ export function App() {
           {inBelly && <BellyContours />}
           {articleId !== undefined && <Detail key={articleId} id={articleId} fullPage
             history={hidden.has(articleId)} me={me ?? null} config={config} onClose={closePeek} onEat={eat} onUneat={uneat} />}
-          {inBelly && <HistoryPanel me={me ?? null} guest={guest} revision={eaten.length} onPeek={id => setPeek({ id, from: 'history' })} importGuest={importGuest} />}
+          {inBelly && <HistoryPanel me={me ?? null} guest={guest} revision={eaten.length} onPeek={id => setPeek({ id, from: 'history' })} />}
           {route === 'account' && <AccountPanel me={me ?? null} config={config} refreshMe={refreshMe} />}
           {route === 'register' && (me ? <AccountPanel me={me} config={config} refreshMe={refreshMe} />
             : <RegistrationPanel config={config} refreshMe={refreshMe} />)}

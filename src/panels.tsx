@@ -129,8 +129,8 @@ export function Detail({ id, history, me, config, fullPage = false, onClose, onE
   return <Modal title={title} onClose={onClose} cloud peeker={!history} animation={animation}>{content}</Modal>
 }
 
-export function HistoryPanel({ me, guest, revision, onPeek, importGuest }: {
-  me: Viewer | null; guest: string[]; revision: number; onPeek: (id: string) => void; importGuest: () => Promise<void>;
+export function HistoryPanel({ me, guest, revision, onPeek }: {
+  me: Viewer | null; guest: string[]; revision: number; onPeek: (id: string) => void;
 }) {
   const [items, setItems] = useState<Card[]>([])
   const [total, setTotal] = useState(0)
@@ -172,10 +172,6 @@ export function HistoryPanel({ me, guest, revision, onPeek, importGuest }: {
         <strong>{total}<small> 件</small></strong>
       </div>
     </div>
-    {me && guest.length > 0 && <div className="history-tools">
-      <button className="button secondary" disabled={action.busy}
-        onClick={() => void action.run(importGuest, '端末の履歴を取り込みました。')}>端末の履歴を取り込む</button>
-    </div>}
     <Notice text={action.message || error} />
     {pending ? <p className="fine" role="status">履歴を読み込んでいます…</p> : items.length > 0 ?
       <ul className="card-list">{items.map(post => <li key={post.id}>
