@@ -300,7 +300,8 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
         await refreshMe()
       })}><Fingerprint size={19} />パスキーでログイン</button>}
       {!config.auth && <p>ログイン機能は現在準備中です。</p>}
-      <a href="#register" className="text-link">新規登録</a>
+      {config.auth && (config.google || config.emailRegistration) &&
+        <a href="#register" className="text-link">新規登録</a>}
       <a href="#sky" className="text-link">ゲストのまま雑学を楽しむ</a>
       <p className="fine">登録前に <a href="#terms">利用規約</a> と <a href="#privacy">プライバシーポリシー</a> をご確認ください。</p>
     </div> : <>
