@@ -172,10 +172,12 @@ export function HistoryPanel({ me, guest, revision, onPeek, importGuest }: {
         <strong>{total}<small> 件</small></strong>
       </div>
     </div>
-    {me && guest.length > 0 && <button className="button secondary" disabled={action.busy}
-      onClick={() => void action.run(importGuest, '端末の履歴を取り込みました。')}>端末の履歴を取り込む</button>}
+    {me && guest.length > 0 && <div className="history-tools">
+      <button className="button secondary" disabled={action.busy}
+        onClick={() => void action.run(importGuest, '端末の履歴を取り込みました。')}>端末の履歴を取り込む</button>
+    </div>}
     <Notice text={action.message || error} />
-    {pending ? <p role="status">履歴を読み込んでいます…</p> : items.length > 0 ?
+    {pending ? <p className="fine" role="status">履歴を読み込んでいます…</p> : items.length > 0 ?
       <ul className="card-list">{items.map(post => <li key={post.id}>
         <button className="panel row-card" onClick={() => onPeek(post.id)}>
           <Cloud className="history-card-icon" size={22} aria-hidden />
@@ -451,10 +453,13 @@ export function PostsPanel() {
     }, payload.status === 'draft' ? '下書きを保存しました。' : '雑学を公開しました。')
   }
 
-  return <section>
-    <PageHeading icon={<Plus size={25} />} title="自分の投稿">耳で聞いても伝わる、短くて身近な雑学を投稿できます。</PageHeading>
+  return <section className="posts-page">
+    <div className="posts-heading">
+      <PageHeading icon={<Plus size={25} />} title="自分の投稿">耳で聞いても伝わる、短くて身近な雑学を投稿できます。</PageHeading>
+      {!edit && <button className="button primary" onClick={() => setEdit('new')}><Plus size={18} aria-hidden />新しい雑学</button>}
+    </div>
     <Notice text={action.message} />
-    {edit ? <form className="panel form" key={current?.id ?? 'new'} onSubmit={save}>
+    {edit ? <form className="panel form post-editor" key={current?.id ?? 'new'} onSubmit={save}>
       <h2>{current ? '雑学を編集' : '雑学を投稿'}</h2>
       <label>タイトル<input name="title" required maxLength={limits.title} defaultValue={current?.title} /></label>
       <label>本文（公開時に必須）<textarea name="body" rows={7} maxLength={limits.body} defaultValue={current?.body} /></label>
@@ -467,15 +472,14 @@ export function PostsPanel() {
         <button type="button" className="button control" onClick={() => setEdit(null)}>キャンセル</button>
       </div>
     </form> : <>
-      <button className="button primary" onClick={() => setEdit('new')}><Plus size={18} />新しい雑学</button>
       {!action.busy && !posts.length && <div className="blank panel">まだ投稿がありません。</div>}
-      <ul className="card-list">{posts.map(post => {
+      {posts.length > 0 && <ul className="card-list">{posts.map(post => {
         const moderated = post.status === 'hidden' || (post.hideAt !== null && post.hideAt <= Date.now())
-        return <li className="panel form" key={post.id}>
+        return <li className="panel post-card" key={post.id}>
           <div className="detail-meta"><Category name={post.category} />
             <span>{moderated ? '非公開' : post.status === 'draft' ? '下書き' : '公開中'}</span>
           </div>
-          <strong>{post.title}</strong>
+          <h2>{post.title}</h2>
           {post.moderationReason && <p className="fine">{post.moderationReason}
             {!moderated && post.hideAt ? ` · 非公開予定 ${new Date(post.hideAt).toLocaleString('ja-JP')}` : ''}</p>}
           <div className="detail-actions">
@@ -483,7 +487,7 @@ export function PostsPanel() {
             <button className="button control" onClick={() => setDeleting(post)}><Trash2 size={16} />削除</button>
           </div>
         </li>
-      })}</ul>
+      })}</ul>}
       {next !== null && <button className="button secondary" onClick={() => void action.run(() => load(next))}>もっと見る</button>}
     </>}
     {deleting && <Modal title="投稿を削除しますか？" onClose={() => setDeleting(null)}>

@@ -308,8 +308,19 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 .account-session > .button.danger { color: #f4b7be; background: transparent; border-color: #855360; }
 .account-session > .button.danger:hover { background: #442836; }
 
-.history-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--frame); }
-.history-heading .page-heading { margin: 0 0 9px; }
+.history-page, .posts-page { display: grid; gap: clamp(16px, 3vw, 24px); }
+:is(.history-page, .posts-page) > :is(.panel, .form-message),
+:is(.history-page, .posts-page) > .card-list .panel { margin: 0; }
+:is(.history-page, .posts-page) > .card-list { display: grid; gap: 12px; }
+:is(.history-page, .posts-page) > .button { justify-self: center; }
+.history-heading, .posts-heading {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px;
+  padding-bottom: clamp(16px, 3vw, 24px); border-bottom: 1px solid var(--frame);
+}
+.history-heading { align-items: center; }
+.history-heading .page-heading, .posts-heading .page-heading { margin: 0; }
+.history-tools { display: flex; justify-content: flex-end; }
+.history-tools .button, .posts-heading .button { min-height: 44px; }
 .history-summary {
   --cloud-highlight: #f9f2ff; --cloud-base: #cfbbec;
   position: relative; isolation: isolate; width: 155px; min-height: 105px; display: grid;
@@ -318,7 +329,15 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 }
 .history-summary strong { color: #3d2e60; font-size: 1.75rem; line-height: 1; }
 .history-summary small { font-size: .76rem; }
-.history-page > .fine { margin-top: 15px; }
+.posts-heading { align-items: end; }
+.posts-heading > .button { justify-self: start; }
+.post-card, .post-editor { display: grid; gap: 14px; padding: clamp(16px, 3.5vw, 26px); }
+.post-card h2 { line-height: 1.55; }
+.post-card .detail-actions, .post-editor .detail-actions { margin-top: 0; }
+.post-card .detail-actions { justify-content: flex-end; padding-top: 12px; border-top: 1px solid var(--frame); }
+.post-card .detail-actions .button { min-height: 44px; }
+.post-editor { gap: 18px; }
+.post-editor .detail-actions { padding-top: 16px; border-top: 1px solid var(--frame); }
 .blank { text-align: center; color: var(--muted); display: grid; gap: 12px; justify-items: center; padding: 32px 18px; }
 .blank > svg { color: var(--accent); }
 .card-list, .compact-list { padding: 0; list-style: none; }
@@ -367,11 +386,16 @@ h2 { font-size: 1.14rem; font-weight: 800; }
   .inner-page { width: calc(100% - 32px); }
   .belly-sky { padding-top: 36px; }
   .belly-chamber { width: calc(100% - 46px); padding: 24px 18px 26px; }
-  .history-heading { gap: 3px; }
-  .history-summary { width: 112px; min-height: 86px; font-size: .68rem; }
+  .history-heading { gap: 10px; }
+  .history-heading h1 { font-size: clamp(1.38rem, 5.6vw, 1.85rem); }
+  .history-heading p { font-size: .88rem; }
+  .history-summary { width: clamp(86px, 22vw, 112px); min-height: 86px; font-size: .68rem; }
   .history-summary strong { font-size: 1.39rem; }
   .row-card { padding: 13px; gap: 10px; }
   .history-card-icon { width: 17px; height: 17px; padding: 7px; }
+}
+@media (max-width: 540px) {
+  .posts-heading { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-height: 500px) and (min-width: 480px) {
   #root:has(.home) .topbar-inner { min-height: 47px; padding-block: 2px; }
