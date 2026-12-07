@@ -9,7 +9,7 @@ const day = 24 * hour
 
 function fixture() {
   const database = new DatabaseSync(':memory:')
-  const folder = new URL('../migrations/', import.meta.url)
+  const folder = new URL('../db/migrations/', import.meta.url)
   for (const file of readdirSync(folder).filter(file => file.endsWith('.sql')).sort()) {
     database.exec(readFileSync(new URL(file, folder), 'utf8'))
   }

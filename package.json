@@ -14,11 +14,13 @@
     "db:drop": "rm -rf .wrangler/state/v3/d1",
     "db:migrate": "wrangler d1 migrations apply DB --local",
     "db:migrate:status": "wrangler d1 migrations list DB --local",
-    "db:seed": "wrangler d1 execute DB --local --file=db/seeds/initial.sql",
+    "db:seed": "npm run db:seed:passkey-authenticators && wrangler d1 execute DB --local --file=db/seeds/initial.sql",
     "db:reset": "npm run db:drop && npm run db:migrate && npm run db:seed",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "db:migrate:remote:status": "wrangler d1 migrations list DB --remote",
-    "db:seed:remote": "wrangler d1 execute DB --remote --file=db/seeds/initial.sql"
+    "db:seed:remote": "npm run db:seed:passkey-authenticators:remote && wrangler d1 execute DB --remote --file=db/seeds/initial.sql",
+    "db:seed:passkey-authenticators": "wrangler d1 execute DB --local --file=db/seeds/passkey_authenticators.sql",
+    "db:seed:passkey-authenticators:remote": "wrangler d1 execute DB --remote --file=db/seeds/passkey_authenticators.sql"
   },
   "engines": {
     "node": ">=22.16"

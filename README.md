@@ -10,7 +10,8 @@ Node.js 24 と npm を使用します。
 
 ```sh
 npm ci
-npm run db:local
+npm run db:migrate
+npm run db:seed
 npm run dev
 ```
 
@@ -26,7 +27,16 @@ npm audit --audit-level=moderate
 
 `npm run test:worker` は本番用にビルドした Worker を隔離したローカル環境で起動し、投稿・通報による公開制限・権利侵害の申出・管理者権限を確認します。D1 はテストごとに作成し、Turnstile の応答はテスト内で再現します。本番の認証情報や Cloudflare アカウントは不要です。
 
-変更するスキーマは `worker/schema.ts` にあります。`npm run db:generate` で Drizzle の差分を生成したあと、番号の重複を確認し、既存の手書きマイグレーションより後ろに来る名前に調整します。`migrations/0001_moderation.sql` に SQLite の公開制限・投稿制限のトリガー、`migrations/0002_seed.sql` に初期データがあります。適用済みのマイグレーションを変更すると既存のD1に反映されないため、運用開始後は新しい差分を追加します。
+DBスキーマは `worker/schema.ts`、マイグレーションは `db/migrations/` にあります。ローカルDBを初期化し直すには `npm run db:reset` を実行します。この操作はローカルD1のデータを削除し、マイグレーションとシードを順に適用します。
+
+| コマンド | 対象 |
+| --- | --- |
+| `npm run db:seed` | ローカルの認証器マスターと初期の雑学データ |
+| `npm run db:seed:remote` | リモートの認証器マスターと初期の雑学データ |
+| `npm run db:seed:passkey-authenticators` | ローカルの認証器マスターのみ |
+| `npm run db:seed:passkey-authenticators:remote` | リモートの認証器マスターのみ |
+
+認証器マスターは `db/seeds/passkey_authenticators.sql` で管理します。再実行するとマスター全体が一括で置き換わり、シードから削除した項目はDBからも削除されます。登録済みのパスキー名はそのままです。
 
 ## 認証とBot対策
 
@@ -58,7 +68,7 @@ Cron は UTC 00:13、08:13、16:13 に起動します。管理画面から AI �
 
 ## 本番公開前
 
-1. Cloudflare の Workers Free を使用し、本番用 D1 を作成してください。IDを `wrangler.jsonc` のダミーIDに代入し、`npx wrangler d1 migrations apply DB --remote` で本番DBに初期スキーマと初期データを適用します。
+1. Cloudflare の Workers Free を使用し、本番用 D1 を作成してください。`wrangler.jsonc` のD1バインディングに本番DBのIDを設定し、`npm run db:migrate:remote` でスキーマを適用した後、`npm run db:seed:remote` で初期データを投入します。
 2. 本番用の `APP_ORIGIN` を設定します。予定ドメインを使う場合は `https://zatubaku.batako.net` です。Google に同じオリジンの `/api/auth/callback/google` を登録し、Turnstile の許可ホスト名も一致させます。秘密値は `npx wrangler secret put <名前>` で登録します。メール登録を有効にする場合は `npx wrangler secret put RESEND_API_KEY` と `MAIL_FROM`、`MAIL_REPLY_TO` の設定が必要です。開発用のクライアント情報と本番用の認証情報は分けてください。
 3. カスタムドメインを設定し、`npm run deploy` を実行します。Google の実アカウント、パスキーを使う各端末、Turnstile、管理者による申出確認、Viwelta の本番動作を確認してください。権利侵害の申出を確認する担当者・確認頻度と、アプリ内に掲載した規約・プライバシーポリシーの文面も公開前に確認します。
 

@@ -270,7 +270,7 @@ export function RegistrationPanel({ config, refreshMe }: { config: Config; refre
       {stage === 'passkey' && <>
         <p>メールアドレスを確認しました。10分以内にパスキーを登録してください。</p>
         <button type="button" className="button primary" disabled={action.busy} onClick={() => void action.run(async () => {
-          requireSuccess(await auth.passkey.addPasskey({ name: 'Zatubaku パスキー', createSession: true }),
+          requireSuccess(await auth.passkey.addPasskey({ createSession: true }),
             'パスキーを登録できませんでした。確認から10分を過ぎた場合は、メール確認からやり直してください。')
           await refreshMe()
           location.hash = 'account'
@@ -287,6 +287,7 @@ export function RegistrationPanel({ config, refreshMe }: { config: Config; refre
 export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; config: Config; refreshMe: () => Promise<void> }) {
   const action = useAction()
   const passkeys = auth.useListPasskeys()
+  const [renamingKey, setRenamingKey] = useState<string | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   return <section>
     <PageHeading icon={<Settings size={24} />} title={me ? 'アカウント' : 'ログイン・新規登録'}>
@@ -327,14 +328,31 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
         <p className="fine">端末に応じて、Touch ID、Face ID、端末のPIN、セキュリティキーなどを使用します。</p>
         {passkeys.isPending ? <p role="status">パスキーを確認しています…</p> : passkeys.error ? <p>パスキーを確認できませんでした。</p> : null}
         <ul className="compact-list">{(passkeys.data ?? []).map(key => <li key={key.id}>
+          {renamingKey === key.id ? <form className="form" onSubmit={event => {
+            event.preventDefault()
+            const name = String(new FormData(event.currentTarget).get('name') ?? '').trim()
+            void action.run(async () => {
+              if (!name) throw new Error('名前を入力してください。')
+              requireSuccess(await auth.passkey.updatePasskey({ id: key.id, name }), '名前を変更できませんでした。')
+              setRenamingKey(null)
+            }, 'パスキーの名前を変更しました。')
+          }}>
+            <label>パスキーの名前<input name="name" required defaultValue={key.name ?? ''} /></label>
+            <button type="submit" className="button primary" disabled={action.busy}>保存する</button>
+            <button type="button" className="button secondary" disabled={action.busy}
+              onClick={() => setRenamingKey(null)}>キャンセル</button>
+          </form> : <>
           <span>{key.name || 'パスキー'}</span>
+          <button type="button" className="button control" disabled={action.busy}
+            onClick={() => setRenamingKey(key.id)}>名前を変更</button>
           <button className="button control" disabled={action.busy} onClick={() => void action.run(async () => {
             requireSuccess(await auth.passkey.deletePasskey({ id: key.id }),
               '削除できませんでした。パスキーだけでログインする場合は、少なくとも1件の登録が必要です。')
           }, 'パスキーを削除しました。')}><Trash2 size={16} />削除</button>
+          </>}
         </li>)}</ul>
         <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
-          requireSuccess(await auth.passkey.addPasskey({ name: 'Zatubaku パスキー' }),
+          requireSuccess(await auth.passkey.addPasskey(),
             '登録できませんでした。ログインし直してお試しください。')
         }, 'パスキーを登録しました。')}><Plus size={16} />パスキーを登録</button>
       </div>

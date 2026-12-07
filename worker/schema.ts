@@ -1,4 +1,5 @@
-import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
+import { sql } from 'drizzle-orm'
+import { check, index, integer, primaryKey, sqliteTable, sqliteView, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
 
 const date = (name: string) => integer(name, { mode: 'timestamp_ms' })
 
@@ -61,6 +62,26 @@ export const passkey = sqliteTable('passkey', {
   createdAt: date('created_at'),
   aaguid: text('aaguid'),
 }, t => [index('passkey_user').on(t.userId)])
+
+export const passkeyAuthenticators = sqliteTable('passkey_authenticators', {
+  aaguid: text('aaguid').primaryKey(),
+  name: text('name').notNull(),
+}, t => [
+  check('passkey_authenticators_lowercase', sql`${t.aaguid} = lower(${t.aaguid})`),
+  check('passkey_authenticators_name', sql`length(trim(${t.name})) > 0`),
+])
+
+export const passkeyNameSequence = sqliteTable('passkey_name_sequence', {
+  userId: text('user_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
+  baseName: text('base_name').notNull(),
+  lastNumber: integer('last_number').notNull(),
+}, t => [primaryKey({ columns: [t.userId, t.baseName] })])
+
+// Managed by the SQL migration together with the naming and seed triggers.
+export const passkeyProviderNames = sqliteView('passkey_provider_names', {
+  id: text('id').notNull(),
+  name: text('name'),
+}).existing()
 
 export const profiles = sqliteTable('profiles', {
   userId: text('user_id').primaryKey().references(() => user.id, { onDelete: 'cascade' }),

@@ -14,7 +14,7 @@ function cookies(response) {
   return response.headers.getSetCookie().map(value => value.split(';')[0]).join('; ')
 }
 
-function testAuthenticator() {
+function testAuthenticator(aaguid = '00000000-0000-0000-0000-000000000000') {
   const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
   const jwk = publicKey.export({ format: 'jwk' })
   const idBytes = randomBytes(32)
@@ -31,7 +31,7 @@ function testAuthenticator() {
     registration(challenge, clientOrigin = origin) {
       const data = clientData('webauthn.create', challenge, clientOrigin)
       const authData = Buffer.concat([
-        rpHash, Buffer.from([0x45]), Buffer.alloc(4), Buffer.alloc(16),
+        rpHash, Buffer.from([0x45]), Buffer.alloc(4), Buffer.from(aaguid.replaceAll('-', ''), 'hex'),
         Buffer.from([0, idBytes.length]), idBytes, coseKey,
       ])
       const attestation = encodeCBOR(new Map([['fmt', 'none'], ['attStmt', new Map()], ['authData', authData]]))
@@ -141,6 +141,8 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.match(await page.text(), /雑学を、バクバク。/)
   await worker.applyD1Migrations('DB')
   const { DB } = await worker.getEnv()
+  const seedAuthenticators = await readFile(new URL('../db/seeds/passkey_authenticators.sql', import.meta.url), 'utf8')
+  await DB.prepare(seedAuthenticators).run()
   const writer = await createLocalUser(DB, secret, 'writer-fixture')
   const reader = await createLocalUser(DB, secret, 'reader-fixture')
   const staff = await createLocalUser(DB, secret, 'staff-fixture')
@@ -363,7 +365,9 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     const authenticator = testAuthenticator()
     const challenge = await options(grant)
     assert.equal(challenge.status, 200)
-    const challengeValue = (await challenge.json()).challenge
+    const registrationOptions = await challenge.json()
+    assert.equal(registrationOptions.user.name, email)
+    const challengeValue = registrationOptions.challenge
     const requestCookies = [grant, cookies(challenge)].join('; ')
     const invalid = await verifyPasskey(requestCookies, authenticator.registration(challengeValue, 'https://invalid.example'))
     assert.ok(invalid.status >= 400)
@@ -384,6 +388,13 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     const registration = await verifyPasskey([grant, cookies(valid)].join('; '), authenticator.registration((await valid.json()).challenge))
     assert.equal(registration.status, 200)
     const credential = await registration.json()
+    const listKeys = async cookie => (await call('auth/passkey/list-user-passkeys', { cookie })).json()
+    assert.equal((await listKeys(cookies(registration)))[0].name, 'Passkey 1')
+    const rename = await call('auth/passkey/update-passkey', {
+      cookie: cookies(registration), method: 'POST', body: { id: credential.id, name: '仕事用の鍵' },
+    })
+    assert.equal(rename.status, 200)
+    assert.equal((await listKeys(cookies(registration)))[0].name, '仕事用の鍵')
     const cannotRemoveLastKey = await call('auth/passkey/delete-passkey', {
       cookie: cookies(registration), method: 'POST', body: { id: credential.id },
     })
@@ -413,11 +424,30 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     assert.equal(login.status, 200)
     assert.equal((await (await call('auth/get-session', { cookie: cookies(login) })).json()).user.id, session.user.id)
 
-    const addKey = await options(cookies(login))
-    assert.equal(addKey.status, 200)
-    const added = await verifyPasskey([cookies(login), cookies(addKey)].join('; '),
-      testAuthenticator().registration((await addKey.json()).challenge), false)
-    assert.equal(added.status, 200)
+    const authenticators = [
+      [undefined, 'Passkey 2'],
+      ['fbfc3007-154e-4ecc-8c0b-6e020557d7bd', 'iCloud Keychain'],
+      ['08987058-cadc-4b81-b6e1-30de50dcbe96', 'Windows Hello'],
+      ['ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4', 'Google Password Manager'],
+      ['d3452668-01fd-4c12-926c-83a4204853aa', 'Microsoft Password Manager'],
+      ['de1e552d-db1d-4423-a619-566b625cdc84', 'Microsoft Authenticator'],
+      ['53414d53-554e-4700-0000-000000000000', 'Samsung Pass'],
+      ['bada5566-a7aa-401f-bd96-45619a55120d', '1Password'],
+      ['d548826e-79b4-db40-a3d8-11116f7e8349', 'Bitwarden'],
+      ['531126d6-e717-415c-9320-3d9aa6981239', 'Dashlane'],
+    ]
+    for (const [aaguid, name] of authenticators) {
+      const addKey = await options(cookies(login))
+      assert.equal(addKey.status, 200)
+      const addOptions = await addKey.json()
+      assert.equal(addOptions.user.name, email)
+      const added = await verifyPasskey([cookies(login), cookies(addKey)].join('; '),
+        testAuthenticator(aaguid).registration(addOptions.challenge), false)
+      assert.equal(added.status, 200)
+      const { id: addedId } = await added.json()
+      assert.equal((await listKeys(cookies(login))).find(key => key.id === addedId)?.name, name)
+    }
+    assert.equal((await listKeys(cookies(login))).find(key => key.id === credential.id)?.name, '仕事用の鍵')
     assert.equal((await call('auth/passkey/delete-passkey', {
       cookie: cookies(login), method: 'POST', body: { id: credential.id },
     })).status, 200)
