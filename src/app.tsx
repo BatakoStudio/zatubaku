@@ -6,7 +6,7 @@ import { CloudStream } from './cloud-stream'
 import { BellyContours, Landscape, StarField } from './ui'
 import { AccountPanel, AdminPanel, Detail, HistoryPanel, Policies, PostsPanel, RegistrationPanel, RightsPanel } from './panels'
 
-const guestConfig: Config = { auth: false, google: false, emailRegistration: false, turnstile: '' }
+const guestConfig: Config = { auth: false, google: false, emailRegistration: false, recovery: false, turnstile: '' }
 
 function currentRoute() {
   return location.hash.slice(1) || 'sky'
@@ -199,11 +199,13 @@ export function App() {
           {route === 'account' && <AccountPanel me={me ?? null} config={config} refreshMe={refreshMe} />}
           {route === 'register' && (me ? <AccountPanel me={me} config={config} refreshMe={refreshMe} />
             : <RegistrationPanel config={config} refreshMe={refreshMe} />)}
+          {route === 'recover' && (me ? <AccountPanel me={me} config={config} refreshMe={refreshMe} />
+            : <RegistrationPanel config={config} refreshMe={refreshMe} recovery />)}
           {route === 'mine' && (me ? <PostsPanel /> : <LoginLink />)}
           {route === 'admin' && (me?.admin ? <AdminPanel /> : <LoginLink />)}
           {route === 'rights' && <RightsPanel config={config} />}
           {['terms', 'privacy', 'guidelines', 'ai'].includes(route) && <Policies page={route} />}
-          {articleId === undefined && !['history', 'account', 'register', 'mine', 'admin', 'rights', 'terms', 'privacy', 'guidelines', 'ai'].includes(route) &&
+          {articleId === undefined && !['history', 'account', 'register', 'recover', 'mine', 'admin', 'rights', 'terms', 'privacy', 'guidelines', 'ai'].includes(route) &&
             <section><h1>ページが見つかりません</h1><a className="button primary" href="#sky">雑学の空に戻る</a></section>}
         </div>
         {inBelly && <a href="#sky" className="belly-exterior" aria-label="お腹の外に出て雑学の空へ">

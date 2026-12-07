@@ -5,7 +5,7 @@ import { drizzleAdapter } from 'better-auth/adapters/drizzle'
 import { passkey } from '@better-auth/passkey'
 import { drizzle } from 'drizzle-orm/d1'
 import { authSchema } from './schema'
-import { claimRegistration, registrationGrant } from './registration'
+import { claimRecovery, claimRegistration, registrationGrant } from './registration'
 
 export interface Bindings {
   DB: D1Database
@@ -42,7 +42,7 @@ export async function enabled(env: Bindings, name: string, fallback = true) {
   return row === null ? fallback : row === 1
 }
 
-export function createAuth(env: Bindings, onRegistrationClaim?: (userId: string) => void) {
+export function createAuth(env: Bindings, onRegistrationClaim?: (grant: NonNullable<Awaited<ReturnType<typeof registrationGrant>>>) => void) {
   if (!authEnabled(env)) return null
   const origin = getOrigin(env)
   const googleOptions = {
@@ -91,7 +91,7 @@ export function createAuth(env: Bindings, onRegistrationClaim?: (userId: string)
               LEFT JOIN profiles p ON p.user_id = u.id
               WHERE u.id = ? AND u.email_verified = 1 AND COALESCE(p.suspended, 0) = 0
                 AND NOT EXISTS (
-                  SELECT 1 FROM registration_grants WHERE user_id = u.id AND completed_at IS NULL
+                  SELECT 1 FROM registration_grants WHERE user_id = u.id AND purpose = 'registration' AND completed_at IS NULL
                 )
             `).bind(session.userId).first()
             if (!eligible) return false
@@ -112,23 +112,34 @@ export function createAuth(env: Bindings, onRegistrationClaim?: (userId: string)
         requireSession: false,
         resolveUser: async ({ ctx }) => {
           const grant = await registrationGrant(env, ctx.headers)
-          if (!grant || !await enabled(env, 'registrations')) {
+          if (!grant || (grant.purpose === 'registration' && !await enabled(env, 'registrations'))) {
             throw new APIError('UNAUTHORIZED', { message: 'メールアドレスの確認が必要です。' })
           }
+          ctx.query = { ...ctx.query, context: grant.tokenHash }
           return { id: grant.id, name: grant.email }
         },
-        afterVerification: async ({ ctx, user }) => {
+        afterVerification: async ({ ctx, user, verification, context }) => {
           const session = await getAuthoritativeSessionFromCtx(ctx)
           if (session) {
             if (session.user.id === user.id && session.user.emailVerified && !ctx.body.createSession) return
             throw new APIError('FORBIDDEN', { message: '現在のログイン状態では新規登録を完了できません。' })
           }
           const grant = await registrationGrant(env, ctx.headers)
-          if (!onRegistrationClaim || !ctx.body.createSession || !grant || grant.id !== user.id
-            || !await claimRegistration(env, user.id)) {
+          if (!onRegistrationClaim || !ctx.body.createSession || !grant || grant.id !== user.id || context !== grant.tokenHash) {
+            throw new APIError('FORBIDDEN', { message: 'メールアドレスを確認してからパスキーを登録してください。' })
+          }
+          if (grant.purpose === 'recovery') {
+            const credentialId = verification.registrationInfo?.credential.id
+            if (ctx.body.name || !credentialId || !await claimRecovery(env, grant.id, grant.tokenHash, credentialId)) {
+              throw new APIError('FORBIDDEN', { message: 'アカウント復旧を完了できませんでした。' })
+            }
+            onRegistrationClaim(grant)
+            return { name: '__zatubaku_recovery__' }
+          }
+          if (!await claimRegistration(env, grant.id, grant.tokenHash)) {
             throw new APIError('FORBIDDEN', { message: '新規登録を完了できませんでした。' })
           }
-          onRegistrationClaim(user.id)
+          onRegistrationClaim(grant)
         },
       },
     })],

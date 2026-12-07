@@ -24,6 +24,14 @@ function requireSuccess(result: { error?: unknown }, message: string) {
   if (result.error) throw new Error(message)
 }
 
+async function registerPasskey(message: string, createSession = false) {
+  const result = await auth.passkey.addPasskey({ createSession })
+  if (result.error && 'code' in result.error && result.error.code === 'ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED') {
+    throw new Error('選択した保存先にはすでにパスキーが登録されています。別の保存先を選んでください。')
+  }
+  requireSuccess(result, message)
+}
+
 function Source({ url }: { url: string }) {
   return <a className="source" href={url} target="_blank" rel="noopener noreferrer">
     <ExternalLink size={15} />情報源を見る<span>{new URL(url).hostname}</span>
@@ -196,9 +204,12 @@ function GoogleButton({ action }: { action: ReturnType<typeof useAction> }) {
   })}><LogIn size={18} />Googleで続ける</button>
 }
 
-export function RegistrationPanel({ config, refreshMe }: { config: Config; refreshMe: () => Promise<void> }) {
+export function RegistrationPanel({ config, refreshMe, recovery = false }: {
+  config: Config; refreshMe: () => Promise<void>; recovery?: boolean
+}) {
   const action = useAction()
-  const [stage, setStage] = useState<'choice' | 'email' | 'code' | 'passkey' | 'existing'>('choice')
+  const [stage, setStage] = useState<'choice' | 'email' | 'code' | 'passkey' | 'existing' | 'unavailable'>(recovery ? 'email' : 'choice')
+  const purpose = recovery ? 'recovery' : 'registration'
   const [email, setEmail] = useState('')
   const [code, setCode] = useState('')
   const [resendAt, setResendAt] = useState(0)
@@ -215,7 +226,7 @@ export function RegistrationPanel({ config, refreshMe }: { config: Config; refre
     if (!token) return
     setToken('')
     try {
-      await api('registration/send', 'POST', { email, token })
+      await api(purpose + '/send', 'POST', { email, token })
       setResendAt(Date.now() + 60_000)
       setCode('')
       setStage('code')
@@ -230,7 +241,7 @@ export function RegistrationPanel({ config, refreshMe }: { config: Config; refre
   }
 
   return <section>
-    <PageHeading icon={<LogIn size={24} />} title="新規登録" />
+    <PageHeading icon={<LogIn size={24} />} title={recovery ? 'アカウント復旧' : '新規登録'} />
     <div className="panel form">
       <Notice text={action.message} />
       {stage === 'choice' && <>
@@ -240,18 +251,19 @@ export function RegistrationPanel({ config, refreshMe }: { config: Config; refre
         {!config.emailRegistration && <p className="fine">メールアドレスでの登録は現在準備中です。</p>}
         <p className="fine">登録前に <a href="#terms">利用規約</a> と <a href="#privacy">プライバシーポリシー</a> をご確認ください。</p>
       </>}
-      {stage === 'email' && <form className="form" onSubmit={event => submit(event, sendCode)}>
+      {stage === 'email' && recovery && !config.recovery && <p>アカウント復旧は現在準備中です。</p>}
+      {stage === 'email' && (!recovery || config.recovery) && <form className="form" onSubmit={event => submit(event, sendCode)}>
         <label>メールアドレス
           <input type="email" autoComplete="email" maxLength={254} required value={email}
             onChange={event => setEmail(event.currentTarget.value)} />
         </label>
-        <Turnstile key={challenge} siteKey={config.turnstile} action="registration_send" onToken={setToken} />
+        <Turnstile key={challenge} siteKey={config.turnstile} action={purpose + '_send'} onToken={setToken} />
         <button className="button primary" disabled={action.busy || !token}>確認コードを送信</button>
       </form>}
       {stage === 'code' && <>
         <form className="form" onSubmit={event => submit(event, async () => {
-          const { status } = await api<{ status: 'verified' | 'existing' }>('registration/verify', 'POST', { email, code })
-          setStage(status === 'existing' ? 'existing' : 'passkey')
+          const { status } = await api<{ status: 'verified' | 'existing' | 'unavailable' }>(purpose + '/verify', 'POST', { email, code })
+          setStage(status === 'verified' ? 'passkey' : status)
         })}>
           <p>{email} に送信した6桁のコードを入力してください。有効期限は5分です。</p>
           <label>確認コード
@@ -260,7 +272,7 @@ export function RegistrationPanel({ config, refreshMe }: { config: Config; refre
           </label>
           <button type="submit" className="button primary" disabled={action.busy}>確認する</button>
         </form>
-        {!resendAt && <Turnstile key={challenge} siteKey={config.turnstile} action="registration_send" onToken={setToken} />}
+        {!resendAt && <Turnstile key={challenge} siteKey={config.turnstile} action={purpose + '_send'} onToken={setToken} />}
         <button type="button" className="button secondary" disabled={action.busy || resendAt > 0 || !token}
           onClick={() => void action.run(sendCode)}>確認コードを再送</button>
         {resendAt > 0 && <p className="fine">再送ボタンは送信から60秒後に使えます。</p>}
@@ -270,8 +282,8 @@ export function RegistrationPanel({ config, refreshMe }: { config: Config; refre
       {stage === 'passkey' && <>
         <p>メールアドレスを確認しました。10分以内にパスキーを登録してください。</p>
         <button type="button" className="button primary" disabled={action.busy} onClick={() => void action.run(async () => {
-          requireSuccess(await auth.passkey.addPasskey({ createSession: true }),
-            'パスキーを登録できませんでした。確認から10分を過ぎた場合は、メール確認からやり直してください。')
+          await registerPasskey(
+            'パスキーを登録できませんでした。確認から10分を過ぎた場合は、メール確認からやり直してください。', true)
           await refreshMe()
           location.hash = 'account'
         })}><Fingerprint size={19} />パスキーを登録</button>
@@ -279,6 +291,7 @@ export function RegistrationPanel({ config, refreshMe }: { config: Config; refre
           onClick={() => setStage('email')}>メール確認からやり直す</button>
       </>}
       {stage === 'existing' && <p>このメールアドレスは登録済みです。登録済みの方法でログインしてください。</p>}
+      {stage === 'unavailable' && <p>このメールアドレスでは復旧できません。認証済みの登録メールアドレスを確認してください。</p>}
       <a href="#account" className="text-link">ログインページへ</a>
     </div>
   </section>
@@ -300,6 +313,7 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
         requireSuccess(await auth.signIn.passkey(), 'パスキーでログインできませんでした。')
         await refreshMe()
       })}><Fingerprint size={19} />パスキーでログイン</button>}
+      {config.recovery && <a href="#recover" className="text-link">パスキーを利用できない方</a>}
       {!config.auth && <p>ログイン機能は現在準備中です。</p>}
       {config.auth && (config.google || config.emailRegistration) &&
         <a href="#register" className="text-link">新規登録</a>}
@@ -325,6 +339,13 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
       </form>
       <div className="panel form">
         <h2>パスキー</h2>
+        {me.googleLinked && <button type="button" className="button secondary" disabled={action.busy || !passkeys.data?.length}
+          onClick={() => void action.run(async () => {
+            await api('me/google', 'DELETE')
+            await refreshMe()
+          }, 'Google連携を解除しました。')}>Google連携を解除</button>}
+        {((me.googleLinked && !passkeys.data?.length && !passkeys.isPending) ||
+          (!me.googleLinked && passkeys.data?.length === 1)) && <p className="fine">最後のログイン方法は削除できません。</p>}
         <p className="fine">端末に応じて、Touch ID、Face ID、端末のPIN、セキュリティキーなどを使用します。</p>
         {passkeys.isPending ? <p role="status">パスキーを確認しています…</p> : passkeys.error ? <p>パスキーを確認できませんでした。</p> : null}
         <ul className="compact-list">{(passkeys.data ?? []).map(key => <li key={key.id}>
@@ -345,15 +366,14 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
           <span>{key.name || 'パスキー'}</span>
           <button type="button" className="button control" disabled={action.busy}
             onClick={() => setRenamingKey(key.id)}>名前を変更</button>
-          <button className="button control" disabled={action.busy} onClick={() => void action.run(async () => {
+          <button className="button control" disabled={action.busy || (!me.googleLinked && passkeys.data?.length === 1)} onClick={() => void action.run(async () => {
             requireSuccess(await auth.passkey.deletePasskey({ id: key.id }),
               '削除できませんでした。パスキーだけでログインする場合は、少なくとも1件の登録が必要です。')
           }, 'パスキーを削除しました。')}><Trash2 size={16} />削除</button>
           </>}
         </li>)}</ul>
         <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
-          requireSuccess(await auth.passkey.addPasskey(),
-            '登録できませんでした。ログインし直してお試しください。')
+          await registerPasskey('登録できませんでした。ログインし直してお試しください。')
         }, 'パスキーを登録しました。')}><Plus size={16} />パスキーを登録</button>
       </div>
       <div className="panel form">

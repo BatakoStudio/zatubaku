@@ -9,12 +9,14 @@ export interface Viewer {
   name: string
   avatar: string
   admin: boolean
+  googleLinked: boolean
 }
 
 export interface Config {
   auth: boolean
   google: boolean
   emailRegistration: boolean
+  recovery: boolean
   turnstile: string
 }
 

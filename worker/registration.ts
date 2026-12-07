@@ -3,6 +3,8 @@ import { HTTPException } from 'hono/http-exception'
 import { mailEnabled, sendMail } from './mail'
 import type { Bindings } from './auth'
 
+export type EmailPurpose = 'registration' | 'recovery'
+
 const minute = 60_000
 const hour = 60 * minute
 const grantDuration = 10 * minute
@@ -25,7 +27,7 @@ function rateLimited() {
   return new HTTPException(429, { message: '時間をおいてから、確認コードを再送してください。' })
 }
 
-export async function sendRegistrationCode(env: Bindings, email: string, ip: string) {
+export async function sendRegistrationCode(env: Bindings, email: string, ip: string, purpose: EmailPurpose = 'registration') {
   const serviceLimit = registrationMailLimit(env)
   if (!mailEnabled(env) || !serviceLimit) {
     throw new HTTPException(503, { message: 'メールアドレスでの登録は現在準備中です。' })
@@ -37,8 +39,8 @@ export async function sendRegistrationCode(env: Bindings, email: string, ip: str
   let codeHash: string
   do {
     code = String(randomInt(1_000_000)).padStart(6, '0')
-    codeHash = digest(env, 'registration-code', email, code)
-  } while (codeHash === previous)
+    codeHash = digest(env, purpose + '-code', email, code)
+  } while (previous && ['registration', 'recovery'].some(scope => digest(env, scope + '-code', email, code) === previous))
 
   const reservation = crypto.randomUUID()
   const emailHash = digest(env, 'registration-email', email)
@@ -60,21 +62,22 @@ export async function sendRegistrationCode(env: Bindings, email: string, ip: str
     `).bind(reservation, emailHash, ipHash, now, now - hour, emailSendLimit, ipSendLimit, serviceLimit,
       email, now - minute, attemptLimit),
     env.DB.prepare(`
-      INSERT INTO registration_codes (email, code_hash, sent_at, expires_at, window_started_at, failures)
-      SELECT ?1, ?2, ?3, ?4, ?3, 0 WHERE EXISTS (SELECT 1 FROM registration_mail_sends WHERE id = ?6)
+      INSERT INTO registration_codes (email, code_hash, sent_at, expires_at, window_started_at, failures, purpose)
+      SELECT ?1, ?2, ?3, ?4, ?3, 0, ?7 WHERE EXISTS (SELECT 1 FROM registration_mail_sends WHERE id = ?6)
       ON CONFLICT (email) DO UPDATE SET
-        code_hash = excluded.code_hash, sent_at = excluded.sent_at, expires_at = excluded.expires_at,
+        purpose = excluded.purpose, code_hash = excluded.code_hash, sent_at = excluded.sent_at, expires_at = excluded.expires_at,
         failures = CASE WHEN window_started_at <= ?5 THEN 0 ELSE failures END,
         window_started_at = CASE WHEN window_started_at <= ?5 THEN ?3 ELSE window_started_at END
-    `).bind(email, codeHash, now, now + 5 * minute, now - hour, reservation),
+    `).bind(email, codeHash, now, now + 5 * minute, now - hour, reservation, purpose),
   ])
   if (!allowed.results.length) throw rateLimited()
 
+  const operation = purpose === 'recovery' ? 'アカウント復旧' : '新規登録'
   try {
     await sendMail(env, {
       to: email,
-      subject: 'ザツバクの新規登録 確認コード',
-      text: `確認コードは ${code} です。有効期限は5分です。登録に心当たりがない場合は、このメールを破棄してください。`,
+      subject: `ザツバクの${operation} 確認コード`,
+      text: `確認コードは ${code} です。有効期限は5分です。お手続きに心当たりがない場合は、このメールを破棄してください。`,
     })
   } catch {
     await env.DB.prepare('UPDATE registration_codes SET expires_at = 0 WHERE email = ? AND sent_at = ?')
@@ -83,33 +86,52 @@ export async function sendRegistrationCode(env: Bindings, email: string, ip: str
   }
 }
 
-export async function verifyRegistrationCode(env: Bindings, email: string, code: string) {
+export async function verifyRegistrationCode(env: Bindings, email: string, code: string, purpose: EmailPurpose = 'registration') {
   const now = Date.now()
   const token = randomBytes(32).toString('base64url')
   const userId = crypto.randomUUID()
   // Count failed guesses and consume a matching code in the same write. Use a
   // batch so a successful check cannot consume a code without issuing its grant.
-  const codeHash = digest(env, 'registration-code', email, code)
-  const [existing, , updated] = await env.DB.batch<{ verified?: number }>([
+  const codeHash = digest(env, purpose + '-code', email, code)
+  const grantHash = digest(env, 'registration-grant', token)
+  const [existing, issued, updated] = await env.DB.batch<{ verified?: number }>([
     env.DB.prepare('SELECT id FROM user WHERE email = ? COLLATE NOCASE').bind(email),
-    env.DB.prepare(`
+    purpose === 'registration' ? env.DB.prepare(`
       INSERT INTO registration_grants (user_id, email, token_hash, expires_at)
       SELECT ?1, ?2, ?3, ?4
       WHERE EXISTS (
         SELECT 1 FROM registration_codes
-        WHERE email = ?2 AND code_hash = ?5 AND expires_at > ?6 AND failures < ?7
+        WHERE email = ?2 AND code_hash = ?5 AND expires_at > ?6 AND failures < ?7 AND purpose = 'registration'
       ) AND NOT EXISTS (SELECT 1 FROM user WHERE email = ?2 COLLATE NOCASE)
-    `).bind(userId, email, digest(env, 'registration-grant', token), now + grantDuration, codeHash, now, attemptLimit),
+      RETURNING user_id
+    `).bind(userId, email, grantHash, now + grantDuration, codeHash, now, attemptLimit) : env.DB.prepare(`
+      INSERT INTO registration_grants (user_id, email, token_hash, expires_at, purpose)
+      SELECT u.id, ?1, ?2, ?3, 'recovery'
+      FROM user u LEFT JOIN profiles p ON p.user_id = u.id
+      WHERE u.email = ?1 COLLATE NOCASE AND u.email_verified = 1 AND COALESCE(p.suspended, 0) = 0
+        AND EXISTS (
+          SELECT 1 FROM registration_codes
+          WHERE email = ?1 AND code_hash = ?4 AND expires_at > ?5 AND failures < ?6 AND purpose = 'recovery'
+        )
+      ON CONFLICT (user_id) DO UPDATE SET email = excluded.email, token_hash = excluded.token_hash,
+        expires_at = excluded.expires_at, purpose = excluded.purpose, claim = NULL, completed_at = NULL,
+        recovery_credential_id = NULL
+      WHERE completed_at IS NOT NULL OR (purpose = 'recovery' AND (claim IS NULL OR expires_at <= ?5))
+      RETURNING user_id
+    `).bind(email, grantHash, now + grantDuration, codeHash, now, attemptLimit),
     env.DB.prepare(`
       UPDATE registration_codes SET
         failures = failures + CASE WHEN code_hash = ?2 THEN 0 ELSE 1 END,
         expires_at = CASE WHEN code_hash = ?2 THEN 0 ELSE expires_at END
-      WHERE email = ?1 AND expires_at > ?3 AND failures < ?4
+      WHERE email = ?1 AND expires_at > ?3 AND failures < ?4 AND purpose = ?5
       RETURNING code_hash = ?2 AS verified
-    `).bind(email, codeHash, now, attemptLimit),
+    `).bind(email, codeHash, now, attemptLimit, purpose),
   ])
   if (!updated.results[0]?.verified) {
     throw new HTTPException(400, { message: '確認コードを確認してください。期限切れや入力上限に達した場合は、時間をおいて再送してください。' })
+  }
+  if (purpose === 'recovery') {
+    return issued.results.length ? { status: 'verified' as const, token } : { status: 'unavailable' as const }
   }
   return existing.results.length ? { status: 'existing' as const } : { status: 'verified' as const, token }
 }
@@ -125,16 +147,16 @@ export async function registrationGrant(env: Bindings, headers: Headers | undefi
     .find(cookie => cookie.startsWith(cookieName + '='))?.slice(cookieName.length + 1)
   if (!token || !/^[\w-]{43}$/.test(token)) return null
   return env.DB.prepare(`
-    SELECT user_id AS id, email FROM registration_grants
+    SELECT user_id AS id, email, purpose, token_hash AS tokenHash FROM registration_grants
     WHERE token_hash = ? AND expires_at > ? AND completed_at IS NULL
-  `).bind(digest(env, 'registration-grant', token), Date.now()).first<{ id: string; email: string }>()
+  `).bind(digest(env, 'registration-grant', token), Date.now()).first<{ id: string; email: string; purpose: EmailPurpose; tokenHash: string }>()
 }
 
 export async function cleanRegistration(env: Bindings) {
   const now = Date.now()
   await env.DB.batch([
     env.DB.prepare(`DELETE FROM user WHERE id IN (
-      SELECT user_id FROM registration_grants WHERE expires_at <= ? AND completed_at IS NULL
+      SELECT user_id FROM registration_grants WHERE expires_at <= ? AND completed_at IS NULL AND purpose = 'registration'
     )`).bind(now),
     env.DB.prepare('DELETE FROM registration_grants WHERE expires_at <= ?').bind(now),
     env.DB.prepare('DELETE FROM registration_codes WHERE window_started_at <= ?1 AND sent_at <= ?1 AND expires_at <= ?2').bind(now - hour, now),
@@ -143,19 +165,19 @@ export async function cleanRegistration(env: Bindings) {
   ])
 }
 
-export async function claimRegistration(env: Bindings, userId: string) {
+export async function claimRegistration(env: Bindings, userId: string, tokenHash: string) {
   const now = Date.now()
   const claim = crypto.randomUUID()
   const [claimed, staged] = await env.DB.batch([
     env.DB.prepare(`
       UPDATE registration_grants SET claim = ?3
-      WHERE user_id = ?2 AND expires_at > ?1 AND claim IS NULL AND completed_at IS NULL
+      WHERE user_id = ?2 AND purpose = 'registration' AND token_hash = ?4 AND expires_at > ?1 AND claim IS NULL AND completed_at IS NULL
         AND COALESCE((SELECT value FROM settings WHERE name = 'registrations'), 1) = 1
         AND NOT EXISTS (
           SELECT 1 FROM user WHERE email = registration_grants.email COLLATE NOCASE
         )
       RETURNING user_id
-    `).bind(now, userId, claim),
+    `).bind(now, userId, claim, tokenHash),
     env.DB.prepare(`
       INSERT INTO user (id, name, email, email_verified, created_at, updated_at)
       SELECT user_id, 'ザツバクの仲間', email, 1, ?1, ?1
@@ -166,14 +188,31 @@ export async function claimRegistration(env: Bindings, userId: string) {
   return Boolean(claimed.results.length && staged.results.length)
 }
 
-export async function releaseRegistration(env: Bindings, userId: string) {
+export async function claimRecovery(env: Bindings, userId: string, tokenHash: string, credentialId: string) {
+  return env.DB.prepare(`
+    UPDATE registration_grants SET claim = ?1, recovery_credential_id = ?2
+    WHERE user_id = ?3 AND token_hash = ?4 AND purpose = 'recovery' AND claim IS NULL
+      AND completed_at IS NULL AND expires_at > ?5
+      AND EXISTS (
+        SELECT 1 FROM user u LEFT JOIN profiles p ON p.user_id = u.id
+        WHERE u.id = ?3 AND u.email = registration_grants.email COLLATE NOCASE AND u.email_verified = 1
+          AND COALESCE(p.suspended, 0) = 0
+      )
+    RETURNING user_id
+  `).bind(crypto.randomUUID(), credentialId, userId, tokenHash, Date.now()).first()
+}
+
+export async function releaseRegistration(env: Bindings, userId: string, tokenHash: string) {
   await env.DB.batch([
     env.DB.prepare(`
       DELETE FROM user WHERE id = ? AND id IN (
-        SELECT user_id FROM registration_grants WHERE completed_at IS NULL
+        SELECT user_id FROM registration_grants
+        WHERE token_hash = ? AND completed_at IS NULL AND purpose = 'registration'
       )
-    `).bind(userId),
-    env.DB.prepare('UPDATE registration_grants SET claim = NULL WHERE user_id = ? AND completed_at IS NULL')
-      .bind(userId),
+    `).bind(userId, tokenHash),
+    env.DB.prepare(`
+      UPDATE registration_grants SET claim = NULL, recovery_credential_id = NULL
+      WHERE user_id = ? AND token_hash = ? AND completed_at IS NULL
+    `).bind(userId, tokenHash),
   ])
 }

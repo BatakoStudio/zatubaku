@@ -100,6 +100,7 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   const verified = []
   const codes = new Map()
   const googleProfiles = new Map()
+  const recoveryNotices = new Map()
   t.mock.method(globalThis, 'fetch', async (input, options) => {
     const url = input instanceof Request ? input.url : String(input)
     if (url === 'https://api.resend.com/emails') {
@@ -109,6 +110,10 @@ test('the built Worker enforces access, moderation visibility, and contact form 
       assert.equal(message.from, 'sender@example.invalid')
       assert.equal(message.reply_to, 'reply@example.invalid')
       if (message.to === 'mail-error@example.invalid') return new Response(null, { status: 500 })
+      if (message.subject.includes('復旧が完了')) {
+        recoveryNotices.set(message.to, message)
+        return new Response(null, { status: 500 })
+      }
       codes.set(message.to, message.text.match(/\b[0-9]{6}\b/)[0])
       return Response.json({ id: 'mail-fixture' })
     }
@@ -453,6 +458,129 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     })).status, 200)
     assert.equal((await call('auth/delete-user', { cookie: cookies(login), method: 'POST', body: {} })).status, 200)
     assert.equal(await DB.prepare('SELECT id FROM user WHERE email = ?').bind(email).first(), null)
+  })
+
+  await t.test('recovery checks eligibility, rotates sessions and preserves the account even if notification fails', async () => {
+    async function sendRecovery(email, valid = true) {
+      const token = crypto.randomUUID()
+      if (valid) tokens.set(token, 'recovery_send')
+      return call('recovery/send', { method: 'POST', ip: '192.0.2.80', body: { email, token } })
+    }
+    const verify = (email, code = codes.get(email)) => call('recovery/verify', { method: 'POST', body: { email, code } })
+    const userId = 'recovery-fixture'
+    const email = userId + '@example.invalid'
+    const old = await createLocalUser(DB, secret, userId)
+    const unknown = 'unknown-recovery@example.invalid'
+    const unverified = 'unverified-recovery@example.invalid'
+    const suspended = 'suspended-recovery@example.invalid'
+    await createLocalUser(DB, secret, 'unverified-recovery')
+    await DB.prepare('UPDATE user SET email_verified = 0 WHERE email = ?').bind(unverified).run()
+    await createLocalUser(DB, secret, 'suspended-recovery')
+    await DB.prepare("INSERT INTO profiles (user_id, suspended) VALUES ('suspended-recovery', 1)").run()
+    await DB.prepare("INSERT INTO profiles (user_id, avatar) VALUES (?, 'lilac')").bind(userId).run()
+    const createdDraft = await call('mine', { method: 'POST', cookie: old, body: { ...draft, status: 'draft' } })
+    assert.equal(createdDraft.status, 201)
+    const { id: draftId } = await createdDraft.json()
+    await DB.prepare('INSERT INTO eats (user_id, post_id, created_at) VALUES (?, ?, ?)').bind(userId, id, Date.now()).run()
+
+    const oldOptions = await options(old)
+    const oldKey = await verifyPasskey([old, cookies(oldOptions)].join('; '),
+      testAuthenticator().registration((await oldOptions.json()).challenge), false)
+    assert.equal(oldKey.status, 200)
+    const { id: oldKeyId } = await oldKey.json()
+    assert.equal((await sendRecovery(email, false)).status, 403)
+    for (const address of [unknown, unverified, suspended]) {
+      assert.deepEqual(await (await sendRecovery(address)).json(), { ok: true })
+      assert.equal((await verify(address)).status, 200)
+      assert.equal((await verify(address)).status, 400)
+    }
+    assert.equal((await send(email, '192.0.2.81')).status, 200)
+    const signupCode = codes.get(email)
+    assert.equal((await verify(email, signupCode)).status, 400)
+    assert.equal((await sendRecovery(email)).status, 429)
+    await DB.prepare('UPDATE registration_codes SET sent_at = ? WHERE email = ?').bind(Date.now() - 61_000, email).run()
+    assert.deepEqual(await (await sendRecovery(email)).json(), { ok: true })
+    assert.equal((await confirm(email)).status, 400)
+    const wrongCode = codes.get(email) === '000000' ? '000001' : '000000'
+    assert.equal((await verify(email, wrongCode)).status, 400)
+    await DB.prepare('UPDATE registration_codes SET expires_at = ?, sent_at = ? WHERE email = ?')
+      .bind(Date.now() - 1, Date.now() - 61_000, email).run()
+    assert.equal((await verify(email)).status, 400)
+    assert.equal((await sendRecovery(email)).status, 200)
+    const firstGrant = await verify(email)
+    assert.deepEqual(await firstGrant.json(), { status: 'verified' })
+    await DB.prepare('UPDATE registration_grants SET expires_at = ? WHERE user_id = ?').bind(Date.now() - 1, userId).run()
+    assert.equal((await options(cookies(firstGrant))).status, 401)
+    await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: new Date() })
+    assert.equal(await DB.prepare('SELECT id FROM user WHERE id = ?').bind(userId).first('id'), userId)
+    await DB.prepare('UPDATE registration_codes SET sent_at = ? WHERE email = ?').bind(Date.now() - 61_000, email).run()
+    assert.equal((await sendRecovery(email)).status, 200)
+    const checks = await Promise.all([verify(email), verify(email)])
+    assert.deepEqual(checks.map(result => result.status).sort(), [200, 400])
+    const grant = cookies(checks.find(result => result.ok))
+    assert.deepEqual(await (await call('me', { cookie: grant })).json(), { user: null })
+    assert.equal((await call('me', { method: 'PATCH', body: { name: 'changed' }, cookie: grant })).status, 401)
+    assert.ok((await call('auth/passkey/delete-passkey', { method: 'POST', body: { id: oldKeyId }, cookie: grant })).status >= 400)
+
+    const authenticator = testAuthenticator()
+    const bad = await options(grant)
+    assert.ok((await verifyPasskey([grant, cookies(bad)].join('; '),
+      authenticator.registration((await bad.json()).challenge, 'https://invalid.example'))).status >= 400)
+    assert.equal((await (await call('me', { cookie: old })).json()).user.id, userId)
+
+    const valid = await options(grant)
+    const challenge = (await valid.json()).challenge
+    const cookie = [grant, cookies(valid)].join('; ')
+    const attempts = await Promise.all([verifyPasskey(cookie, authenticator.registration(challenge)),
+      verifyPasskey(cookie, authenticator.registration(challenge))])
+    assert.equal(attempts.filter(result => result.ok).length, 1)
+    const recovered = attempts.find(result => result.ok)
+    const { user } = await (await call('me', { cookie: cookies(recovered) })).json()
+    assert.equal(user.id, userId)
+    assert.equal(user.avatar, 'lilac')
+    assert.equal(await DB.prepare('SELECT author_id FROM posts WHERE id = ?').bind(draftId).first('author_id'), userId)
+    assert.equal(await DB.prepare('SELECT post_id FROM eats WHERE user_id = ? AND post_id = ?').bind(userId, id).first('post_id'), id)
+    assert.deepEqual(await (await call('me', { cookie: old })).json(), { user: null })
+    assert.equal((await options(grant)).status, 401)
+    const keys = await (await call('auth/passkey/list-user-passkeys', { cookie: cookies(recovered) })).json()
+    assert.equal(keys.length, 2)
+    assert.ok(keys.some(key => key.id === oldKeyId))
+    assert.ok(keys.some(key => key.name === 'Passkey 2'))
+    for (let attempt = 0; attempt < 50 && !recoveryNotices.has(email); attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.match(recoveryNotices.get(email)?.text ?? '', /新しいパスキー/)
+    assert.equal((await (await call('me', { cookie: cookies(recovered) })).json()).user.id, userId)
+  })
+
+  await t.test('concurrent removals preserve at least one Google or passkey credential', async () => {
+    const userId = 'google-fixture-delete'
+    const cookie = await createLocalUser(DB, secret, userId)
+    await DB.prepare("INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, 'google', ?, 0, 0)")
+      .bind(userId, userId, userId).run()
+    const unlink = () => call('me/google', { method: 'DELETE', cookie })
+    assert.equal((await unlink()).status, 409)
+    async function addKey() {
+      const challenge = await options(cookie)
+      assert.equal(challenge.status, 200)
+      const response = await verifyPasskey([cookie, cookies(challenge)].join('; '),
+        testAuthenticator().registration((await challenge.json()).challenge), false)
+      assert.equal(response.status, 200)
+      return (await response.json()).id
+    }
+    const remove = id => call('auth/passkey/delete-passkey', { method: 'POST', body: { id }, cookie })
+    assert.equal((await remove(await addKey())).status, 200)
+    const first = await addKey()
+    assert.equal((await unlink()).status, 200)
+    const second = await addKey()
+    const results = await Promise.all([remove(first), remove(second)])
+    assert.equal(results.filter(response => response.ok).length, 1)
+    const last = await (await call('auth/passkey/list-user-passkeys', { cookie })).json()
+    assert.equal(last.length, 1)
+    await DB.prepare("INSERT INTO account (id, account_id, provider_id, user_id, created_at, updated_at) VALUES (?, ?, 'google', ?, 0, 0)")
+      .bind(userId, userId, userId).run()
+    const mixed = await Promise.all([unlink(), remove(last[0].id)])
+    assert.equal(mixed.filter(response => response.ok).length, 1)
   })
 
   await t.test('expired codes and grants are rejected and scheduled cleanup removes temporary data', async () => {

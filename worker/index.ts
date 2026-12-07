@@ -8,8 +8,8 @@ import { avatarNames, categories, limits, reportReasons } from '../src/content'
 import { cardFields, publicFields, visible } from './access'
 import { authEnabled, createAuth, enabled, getOrigin, googleEnabled, type Bindings } from './auth'
 import { generateTrivia } from './generate'
-import { mailEnabled } from './mail'
-import { cleanRegistration, registrationCookie, registrationMailLimit, releaseRegistration, sendRegistrationCode, verifyRegistrationCode } from './registration'
+import { mailEnabled, sendMail } from './mail'
+import { cleanRegistration, registrationCookie, registrationGrant, registrationMailLimit, releaseRegistration, sendRegistrationCode, verifyRegistrationCode, type EmailPurpose } from './registration'
 import { fingerprint } from './fingerprint'
 import { eats, posts, profiles, reports, rightsClaims } from './schema'
 
@@ -121,32 +121,38 @@ app.onError((error, c) => {
   return c.json({ error: '処理できませんでした。時間をおいてお試しください。' }, 500)
 })
 
+function emailAuthEnabled(env: Bindings) {
+  return authEnabled(env) && mailEnabled(env) && Boolean(registrationMailLimit(env))
+    && Boolean(env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET)
+}
+
 app.get('/api/config', async c => c.json({
   auth: authEnabled(c.env),
   google: authEnabled(c.env) && googleEnabled(c.env),
   turnstile: c.env.TURNSTILE_SITE_KEY || '',
-  emailRegistration: authEnabled(c.env) && mailEnabled(c.env) && Boolean(registrationMailLimit(c.env))
-    && Boolean(c.env.TURNSTILE_SITE_KEY && c.env.TURNSTILE_SECRET) && await enabled(c.env, 'registrations'),
+  emailRegistration: emailAuthEnabled(c.env) && await enabled(c.env, 'registrations'),
+  recovery: emailAuthEnabled(c.env),
 }))
 
 const registrationEmail = z.string().trim().max(254).toLowerCase().pipe(z.email())
 
-app.post('/api/registration/send', async c => {
-  if (!authEnabled(c.env) || !await enabled(c.env, 'registrations')) throw unavailable()
-  const { email, token } = await input(c, z.object({ email: registrationEmail, token: z.string().max(2048) }))
-  await verifyTurnstile(c, token, 'registration_send')
-  await sendRegistrationCode(c.env, email, c.req.header('CF-Connecting-IP') ?? 'local')
-  return c.json({ ok: true })
-})
+for (const purpose of ['registration', 'recovery'] satisfies EmailPurpose[]) {
+  app.post(`/api/${purpose}/send`, async c => {
+    if (!emailAuthEnabled(c.env) || (purpose === 'registration' && !await enabled(c.env, 'registrations'))) throw unavailable()
+    const { email, token } = await input(c, z.object({ email: registrationEmail, token: z.string().max(2048) }))
+    await verifyTurnstile(c, token, purpose + '_send')
+    await sendRegistrationCode(c.env, email, c.req.header('CF-Connecting-IP') ?? 'local', purpose)
+    return c.json({ ok: true })
+  })
 
-app.post('/api/registration/verify', async c => {
-  if (!authEnabled(c.env) || !await enabled(c.env, 'registrations')) throw unavailable()
-  const { email, code } = await input(c, z.object({ email: registrationEmail, code: z.string().regex(/^\d{6}$/) }))
-  const result = await verifyRegistrationCode(c.env, email, code)
-  const secure = getOrigin(c.env).protocol === 'https:'
-  c.header('Set-Cookie', registrationCookie(result.status === 'verified' ? result.token : '', secure))
-  return c.json({ status: result.status })
-})
+  app.post(`/api/${purpose}/verify`, async c => {
+    if (!authEnabled(c.env) || (purpose === 'registration' && !await enabled(c.env, 'registrations'))) throw unavailable()
+    const { email, code } = await input(c, z.object({ email: registrationEmail, code: z.string().regex(/^\d{6}$/) }))
+    const result = await verifyRegistrationCode(c.env, email, code, purpose)
+    c.header('Set-Cookie', registrationCookie(result.status === 'verified' ? result.token : '', getOrigin(c.env).protocol === 'https:'))
+    return c.json({ status: result.status })
+  })
+}
 
 // Keep the exposed authentication surface limited to the supported UI actions.
 const authGet = new Set(['callback/google', 'get-session', 'passkey/generate-register-options',
@@ -157,8 +163,8 @@ const authPost = new Set(['sign-in/social', 'sign-out', 'delete-user', 'passkey/
 app.on(['GET', 'POST'], ['/api/auth/*'], async c => {
   const path = c.req.path.slice('/api/auth/'.length)
   if (!(c.req.method === 'GET' ? authGet : authPost).has(path)) throw unavailable()
-  let claimedUser: string | undefined
-  const auth = createAuth(c.env, id => { claimedUser = id })
+  let claim: NonNullable<Awaited<ReturnType<typeof registrationGrant>>> | undefined
+  const auth = createAuth(c.env, grant => { claim = grant })
   if (!auth) return c.json({ error: 'ログインは現在準備中です。' }, 503)
   const managesPasskey = ['passkey/generate-register-options', 'passkey/verify-registration',
     'passkey/list-user-passkeys', 'passkey/update-passkey', 'passkey/delete-passkey'].includes(path)
@@ -175,7 +181,7 @@ app.on(['GET', 'POST'], ['/api/auth/*'], async c => {
   }
   try {
     const response = await auth.handler(c.req.raw)
-    if (response.ok && claimedUser) {
+    if (response.ok && claim) {
       // The Better Auth response may have immutable headers.
       const result = new Response(response.body, response)
       result.headers.append('Set-Cookie', registrationCookie('', getOrigin(c.env).protocol === 'https:'))
@@ -183,7 +189,20 @@ app.on(['GET', 'POST'], ['/api/auth/*'], async c => {
     }
     return response
   } finally {
-    if (claimedUser) await releaseRegistration(c.env, claimedUser)
+    if (claim) {
+      const { id, tokenHash, email, purpose } = claim
+      if (purpose === 'recovery') {
+        const completed = await c.env.DB.prepare(
+          'SELECT completed_at FROM registration_grants WHERE user_id = ? AND token_hash = ?',
+        ).bind(id, tokenHash).first<number>('completed_at')
+        if (completed) c.executionCtx.waitUntil(sendMail(c.env, {
+          to: email,
+          subject: 'ザツバクのアカウント復旧が完了しました',
+          text: `アカウントの復旧が完了し、新しいパスキーが登録されました。心当たりがない場合は、メールアカウントを保護したうえで、ザツバクのアカウント画面から身に覚えのないパスキーを削除してください。\n${getOrigin(c.env).origin}/#account`,
+        }).catch(() => { console.error('Account recovery notification failed') }))
+      }
+      await releaseRegistration(c.env, id, tokenHash)
+    }
   }
 })
 
@@ -191,7 +210,21 @@ app.get('/api/me', async c => {
   const user = await identity(c)
   if (!user) return c.json({ user: null })
   const [profile] = await db(c).select({ avatar: profiles.avatar }).from(profiles).where(eq(profiles.userId, user.id))
-  return c.json({ user: { id: user.id, name: user.name, avatar: profile?.avatar ?? 'mint', admin: isAdmin(c, user.id) } })
+  const google = await c.env.DB.prepare("SELECT 1 FROM account WHERE user_id = ? AND provider_id = 'google'")
+    .bind(user.id).first()
+  return c.json({ user: { id: user.id, name: user.name, avatar: profile?.avatar ?? 'mint',
+    admin: isAdmin(c, user.id), googleLinked: Boolean(google) } })
+})
+
+app.delete('/api/me/google', async c => {
+  const user = await identity(c, true)
+  const removed = await c.env.DB.prepare(`
+    DELETE FROM account WHERE user_id = ?1 AND provider_id = 'google'
+      AND EXISTS (SELECT 1 FROM passkey WHERE user_id = ?1)
+    RETURNING id
+  `).bind(user.id).first()
+  if (!removed) throw new HTTPException(409, { message: 'Google連携を解除するには、パスキーを1件以上登録してください。' })
+  return c.json({ ok: true })
 })
 
 app.patch('/api/me', async c => {
