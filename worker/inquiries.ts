@@ -46,36 +46,48 @@ export async function acceptInquiry(env: Bindings, data: {
   }
 }
 
-export async function notifyInquiry(env: Bindings, id: string) {
+type SubmissionKind = 'inquiry' | 'rights_claim'
+
+function notificationSource(kind: SubmissionKind) {
+  return kind === 'inquiry'
+    ? { table: 'inquiries', label: 'お問い合わせ', pending: 'completed_at IS NULL' }
+    : { table: 'rights_claims', label: '権利侵害の申出', pending: '1 = 1' }
+}
+
+export async function notifySubmission(env: Bindings, id: string, kind: SubmissionKind) {
   if (!inquiriesEnabled(env)) return
   const now = Date.now()
-  const inquiry = await env.DB.prepare(`
-    UPDATE inquiries SET notification_claimed_at = ?2, notification_attempts = notification_attempts + 1
-    WHERE id = ?1 AND notified_at IS NULL AND completed_at IS NULL AND notification_attempts < 5
+  const source = notificationSource(kind)
+  const submission = await env.DB.prepare(`
+    UPDATE ${source.table} SET notification_claimed_at = ?2, notification_attempts = notification_attempts + 1
+    WHERE id = ?1 AND notified_at IS NULL AND ${source.pending} AND notification_attempts < 5
       AND created_at > ?3 AND (notification_claimed_at IS NULL OR notification_claimed_at <= ?4)
     RETURNING id, created_at
   `).bind(id, now, now - 23 * hour, now - retryInterval).first<{ id: string; created_at: number }>()
-  if (!inquiry) return
+  if (!submission) return
   try {
     // Keep personal information in the authenticated management screen.
     await sendMail(env, {
-      to: notificationRecipients(env), subject: 'Zatubakuにお問い合わせが届きました',
-      text: `お問い合わせを受け付けました。\n受付番号: ${inquiry.id}\n受付日時: ${new Date(inquiry.created_at).toISOString()}\n管理画面で内容を確認してください。\n${getOrigin(env).origin}/#admin`,
-    }, `inquiry/${id}`)
-    await env.DB.prepare('UPDATE inquiries SET notified_at = ? WHERE id = ?').bind(Date.now(), id).run()
+      to: notificationRecipients(env), subject: `Zatubakuに${source.label}が届きました`,
+      text: `${source.label}を受け付けました。\n受付番号: ${submission.id}\n受付日時: ${new Date(submission.created_at).toISOString()}\n管理画面で内容を確認してください。\n${getOrigin(env).origin}/#admin`,
+    }, `${kind}/${id}`)
+    await env.DB.prepare(`UPDATE ${source.table} SET notified_at = ? WHERE id = ?`).bind(Date.now(), id).run()
   } catch {
-    console.warn('Inquiry notification failed')
+    console.warn('Submission notification failed', kind)
   }
 }
 
 export async function maintainInquiries(env: Bindings) {
   const now = Date.now()
   await env.DB.prepare('DELETE FROM inquiry_sends WHERE created_at <= ?').bind(now - hour).run()
-  const pending = await env.DB.prepare(`
-    SELECT id FROM inquiries WHERE notified_at IS NULL AND completed_at IS NULL
-      AND notification_attempts < 5 AND created_at > ?1
-      AND (notification_claimed_at IS NULL OR notification_claimed_at <= ?2)
-    ORDER BY created_at LIMIT 10
-  `).bind(now - 23 * hour, now - retryInterval).all<{ id: string }>()
-  for (const inquiry of pending.results) await notifyInquiry(env, inquiry.id)
+  for (const kind of ['inquiry', 'rights_claim'] as const) {
+    const source = notificationSource(kind)
+    const pending = await env.DB.prepare(`
+      SELECT id FROM ${source.table} WHERE notified_at IS NULL AND ${source.pending}
+        AND notification_attempts < 5 AND created_at > ?1
+        AND (notification_claimed_at IS NULL OR notification_claimed_at <= ?2)
+      ORDER BY created_at LIMIT 10
+    `).bind(now - 23 * hour, now - retryInterval).all<{ id: string }>()
+    for (const submission of pending.results) await notifySubmission(env, submission.id, kind)
+  }
 }

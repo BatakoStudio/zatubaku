@@ -42,7 +42,7 @@ test('inquiry intake, management, limits and notification retries', async t => {
     const request = new Request(input, options)
     if (url === 'https://challenges.cloudflare.com/turnstile/v0/siteverify') {
       const token = new URLSearchParams(await request.text()).get('response')
-      return Response.json({ success: tokens.delete(token), hostname: 'localhost', action: 'contact' })
+      return Response.json({ success: tokens.delete(token), hostname: 'localhost', action: token?.startsWith('rights-') ? 'rights' : 'contact' })
     }
     if (url === 'https://api.resend.com/emails') {
       sent.push({ message: await request.json(), key: request.headers.get('idempotency-key') })
@@ -130,4 +130,39 @@ test('inquiry intake, management, limits and notification retries', async t => {
   await DB.prepare('UPDATE inquiry_sends SET created_at = ?').bind(Date.now() - 3_700_000).run()
   await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: new Date() })
   assert.equal((await DB.prepare('SELECT count(*) AS n FROM inquiry_sends').first()).n, 0)
+  function rightsRequest() {
+    const token = 'rights-' + crypto.randomUUID()
+    tokens.add(token)
+    return { postLink: origin + '/#post/' + crypto.randomUUID(), email: 'claimant@example.invalid',
+      details: 'This article contains private information.', token }
+  }
+  const rights = rightsRequest()
+  const noticesBeforeRights = sent.length
+  assert.equal((await call('rights', 'POST', { ...rights, token: 'invalid-rights' })).status, 403)
+  assert.equal(sent.length, noticesBeforeRights)
+  assert.equal((await call('rights', 'POST', rights)).status, 201)
+  assert.deepEqual(sent.at(-1).message.to, ['staff@example.invalid', 'second@example.invalid'])
+  assert.match(sent.at(-1).message.subject, /権利侵害の申出/)
+  assert.ok(!sent.at(-1).message.text.includes(rights.email))
+  let claim = await DB.prepare('SELECT * FROM rights_claims WHERE post_link = ?').bind(rights.postLink).first()
+  assert.ok(claim.notified_at)
+  assert.equal(sent.at(-1).key, 'rights_claim/' + claim.id)
+  mailFails = true
+  const failedRights = rightsRequest()
+  assert.equal((await call('rights', 'POST', failedRights)).status, 201)
+  claim = await DB.prepare('SELECT * FROM rights_claims WHERE post_link = ?').bind(failedRights.postLink).first()
+  assert.equal(claim.notified_at, null)
+  assert.equal(claim.details, failedRights.details)
+  await DB.prepare('UPDATE rights_claims SET notification_claimed_at = ? WHERE id = ?').bind(Date.now() - 1_000_000, claim.id).run()
+  mailFails = false
+  await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: new Date() })
+  assert.ok((await DB.prepare('SELECT notified_at FROM rights_claims WHERE id = ?').bind(claim.id).first()).notified_at)
+  const lastNoticeCount = sent.length
+  await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: new Date() })
+  assert.equal(sent.length, lastNoticeCount)
+  const claims = (await (await call('admin', 'GET', undefined, staff)).json()).claims
+  assert.ok(claims.every(item => item.notified_at !== null))
+  assert.equal((await call('admin', 'POST', { action: 'close_claim', id: claim.id }, staff)).status, 200)
+  assert.equal(await DB.prepare('SELECT id FROM rights_claims WHERE id = ?').bind(claim.id).first(), null)
+
 })

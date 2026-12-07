@@ -140,6 +140,9 @@ export const rightsClaims = sqliteTable('rights_claims', {
   email: text('email').notNull(),
   details: text('details').notNull(),
   createdAt: integer('created_at').notNull(),
+  notifiedAt: integer('notified_at'),
+  notificationAttempts: integer('notification_attempts').notNull().default(0),
+  notificationClaimedAt: integer('notification_claimed_at'),
 })
 
 export const inquiries = sqliteTable('inquiries', {

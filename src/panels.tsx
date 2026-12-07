@@ -579,7 +579,7 @@ const adminPostStatuses: Record<string, string> = {
 type AdminData = {
   posts: { id: string; title: string; body: string; source: string; kind: string; status: string; author_id: string | null; hide_at: number | null }[]
   reports: { id: string; post_id: string; reason: keyof typeof reportReasons; active: number }[]
-  claims: { id: string; post_link: string; email: string; details: string }[]
+  claims: { id: string; post_link: string; email: string; details: string; created_at: number; notified_at: number | null; notification_attempts: number }[]
   inquiries: { id: string; email: string; subject: string; body: string; created_at: number; completed_at: number | null; notified_at: number | null; notification_attempts: number }[]
   settings: { name: string; value: number }[]
   next: number | null
@@ -681,6 +681,7 @@ export function AdminPanel() {
         {data.claims.map(claim => <div className="admin-row admin-record" key={claim.id}>
           <a className="text-link" href={claim.post_link} rel="noopener noreferrer" target="_blank">{claim.post_link}</a>
           <p className="fine">{claim.email}</p><p className="article-body">{claim.details}</p>
+          <p className="fine">{claim.notified_at !== null ? '通知済み' : claim.notification_attempts >= 5 || claim.created_at <= Date.now() - 23 * 3_600_000 ? '通知停止・未送信' : '通知待ち'}</p>
           <button className="button danger" disabled={action.busy} onClick={() => setConfirmation({
             action: 'close_claim', id: claim.id, text: '対応済みの申出と連絡先を削除しますか？',
           })}>対応済みにして削除</button>

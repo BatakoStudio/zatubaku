@@ -7,7 +7,7 @@ import { z } from 'zod'
 import { categories, limits, reportReasons } from '../src/content'
 import { cardFields, publicFields, visible } from './access'
 import { authEnabled, createAuth, enabled, getOrigin, googleEnabled, type Bindings } from './auth'
-import { acceptInquiry, inquiriesEnabled, maintainInquiries, notifyInquiry } from './inquiries'
+import { acceptInquiry, inquiriesEnabled, maintainInquiries, notifySubmission } from './inquiries'
 import { generateTrivia } from './generate'
 import { mailEnabled, sendMail } from './mail'
 import { cleanRegistration, registrationCookie, registrationGrant, registrationMailLimit, releaseRegistration, sendRegistrationCode, verifyRegistrationCode, type EmailPurpose } from './registration'
@@ -471,8 +471,10 @@ app.post('/api/rights', async c => {
     throw new HTTPException(400, { message: '共有ボタンで取得できる雑学のURLを入力してください。' })
   }
   await verifyTurnstile(c, data.token, 'rights')
-  await db(c).insert(rightsClaims).values({ id: crypto.randomUUID(), postLink: data.postLink,
+  const id = crypto.randomUUID()
+  await db(c).insert(rightsClaims).values({ id, postLink: data.postLink,
     email: data.email, details: data.details, createdAt: Date.now() })
+  await notifySubmission(c.env, id, 'rights_claim')
   return c.json({ ok: true }, 201)
 })
 
@@ -485,7 +487,7 @@ app.post('/api/contact', async c => {
   }))
   await verifyTurnstile(c, data.token, 'contact')
   await acceptInquiry(c.env, data, c.req.header('CF-Connecting-IP') ?? 'local')
-  await notifyInquiry(c.env, data.id)
+  await notifySubmission(c.env, data.id, 'inquiry')
   return c.json({ ok: true }, 201)
 })
 
@@ -495,7 +497,7 @@ app.get('/api/admin', async c => {
   const results = await c.env.DB.batch([
     c.env.DB.prepare('SELECT id, title, body, source, kind, status, author_id, hide_at FROM posts ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
     c.env.DB.prepare('SELECT id, post_id, reason, active, created_at FROM reports ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
-    c.env.DB.prepare('SELECT id, post_link, email, details, created_at FROM rights_claims ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
+    c.env.DB.prepare('SELECT id, post_link, email, details, created_at, notified_at, notification_attempts FROM rights_claims ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
     c.env.DB.prepare('SELECT name, value FROM settings'),
     c.env.DB.prepare('SELECT id, email, subject, body, created_at, completed_at, notified_at, notification_attempts FROM inquiries ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
   ])
