@@ -15,6 +15,7 @@ export interface Config {
   google: boolean
   emailRegistration: boolean
   recovery: boolean
+  contact: boolean
   turnstile: string
 }
 

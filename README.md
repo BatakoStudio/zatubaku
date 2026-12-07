@@ -78,3 +78,15 @@ Cron は UTC 00:13、08:13、16:13 に起動します。管理画面から AI �
 Workers Free は1日10万件の Workers リクエスト、D1は1日500万行の読み取り・10万行の書き込み、Workers AIは1日1万 Neurons が無料枠です。静的アセットは直接配信し、公開APIは最大12件のカードを返します。公開APIは雲の手持ちが少なくなったときにだけ次のページを取得します。公開経路は同じ公開条件を使用します。キャッシュは抑止し、覗き見のたびに詳細を再取得します。Workers のIP単位の制限は地域ごとの概算です。投稿・通報の件数上限は D1 が更新時に判定します。[Workers の料金](https://developers.cloudflare.com/workers/platform/pricing/) · [D1 の料金](https://developers.cloudflare.com/d1/platform/pricing/) · [Workers AI の料金](https://developers.cloudflare.com/workers-ai/platform/pricing/) · [Workers のレート制限](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) · [Turnstile のプラン](https://developers.cloudflare.com/turnstile/plans/)
 
 公開を想定したリポジトリです。秘密情報、本番データ、ログは追加しないでください。環境変数のサンプルは秘密値を空欄にし、実際の値はローカルの `.dev.vars` と Cloudflare Secrets に保存します。GitHub Actions では Gitleaks で Git 履歴を検査し、検出内容をマスクします。CI の検査は push やプルリクエストの後に実行されます。ライセンス、名称・ロゴの利用条件は今後決定します。
+
+## お問い合わせ
+
+フッターとプライバシーポリシーから、ログイン不要の問い合わせフォームを開けます。
+問い合わせはD1に保存され、管理者は運用管理画面で確認・対応済みへの変更・未対応への差し戻しができます。返信は表示されたメールアドレスから行います。対応済みの問い合わせは確認後に削除できます。
+
+利用にはDBマイグレーションの適用と、既存のメール送信設定、Turnstile設定、`ADMIN_USER_EMAILS`の設定が必要です。
+通知メールは`ADMIN_USER_EMAILS`に設定した管理者全員へ送信し、受付番号・日時・管理画面へのリンクを含みます。通知失敗時も問い合わせは保持し、15分ごとの定期処理で受付から23時間以内に最大5回まで送信を試みます。Resendの冪等キーで再送時の重複を抑えます。通知状態は管理画面に表示します。
+
+送信制限は同一メールアドレスで60秒間隔・1時間5件、同一IPで1時間10件、全体で1時間100件です。D1のトランザクションで検証し、制限用のメールアドレス・IPのハッシュは1時間経過後の定期処理で削除します。
+
+問い合わせの統合テストは、ビルド後に `node --test test/inquiries.integration.mjs` で実行できます。隔離したローカルDBと外部サービスのモックを使用します。

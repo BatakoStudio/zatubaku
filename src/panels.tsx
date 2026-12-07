@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowLeft, ArrowUpRight, ChevronRight, Cloud, ExternalLink, Fingerprint, Flag, Ghost, History, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
+import { ArrowLeft, ArrowUpRight, ChevronRight, Cloud, ExternalLink, Fingerprint, Flag, Ghost, History, Mail, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
 import { api, auth, type Config, type Viewer } from './client'
 import { categories, limits, reportReasons, type Card, type OwnPost, type Post } from './content'
 import { BakuProfile, BiteIcon, Category, CloudShape, Modal, ReleasedCloud, Turnstile } from './ui'
@@ -535,6 +535,43 @@ export function RightsPanel({ config }: { config: Config }) {
   </section>
 }
 
+export function ContactPanel({ config }: { config: Config }) {
+  const action = useAction()
+  const [submitted, setSubmitted] = useState(false)
+  const [requestId] = useState(() => crypto.randomUUID())
+  const [token, setToken] = useState('')
+  const [challenge, setChallenge] = useState(0)
+  return <section>
+    <PageHeading icon={<Mail size={25} />} title="お問い合わせ">サービスや個人情報の取り扱いについてのお問い合わせを受け付けています。</PageHeading>
+    <Notice text={action.message} />
+    {submitted ? <div className="panel form" role="status">
+      <p>お問い合わせを受け付けました。</p>
+      <p className="fine">運営が内容を確認し、必要に応じて返信先メールアドレスへご連絡します。</p>
+      <a href="#sky" className="text-link">雑学の空へ</a>
+    </div> : !config.contact ? <p role="status">お問い合わせは現在準備中です。</p> : <form className="panel form" onSubmit={event => {
+      event.preventDefault()
+      if (action.busy || !token) return
+      const data = new FormData(event.currentTarget)
+      void action.run(async () => {
+        try {
+          await api('contact', 'POST', { id: requestId, email: data.get('email'), subject: data.get('subject'), body: data.get('body'), token })
+          setSubmitted(true)
+        } finally {
+          setToken('')
+          setChallenge(previous => previous + 1)
+        }
+      })
+    }}>
+      <label>返信先メールアドレス<input name="email" type="email" autoComplete="email" maxLength={254} required /></label>
+      <label>件名<input name="subject" maxLength={100} required /></label>
+      <label>お問い合わせ内容<textarea name="body" rows={7} maxLength={3000} required /></label>
+      <p className="fine">送信された情報は、お問い合わせへの対応のために利用します。個人情報の取り扱いは<a href="#privacy">プライバシーポリシー</a>をご確認ください。</p>
+      <Turnstile key={challenge} siteKey={config.turnstile} action="contact" onToken={setToken} />
+      <button className="button primary" disabled={action.busy || !token}>送信する</button>
+    </form>}
+  </section>
+}
+
 const adminPostStatuses: Record<string, string> = {
   draft: '下書き', public: '公開中', hidden: '非公開', deleted: '削除済み',
 }
@@ -543,6 +580,7 @@ type AdminData = {
   posts: { id: string; title: string; body: string; source: string; kind: string; status: string; author_id: string | null; hide_at: number | null }[]
   reports: { id: string; post_id: string; reason: keyof typeof reportReasons; active: number }[]
   claims: { id: string; post_link: string; email: string; details: string }[]
+  inquiries: { id: string; email: string; subject: string; body: string; created_at: number; completed_at: number | null; notified_at: number | null; notification_attempts: number }[]
   settings: { name: string; value: number }[]
   next: number | null
 }
@@ -648,6 +686,38 @@ export function AdminPanel() {
           })}>対応済みにして削除</button>
         </div>)}
       </div>
+      <div className="panel form admin-panel">
+        <h2>お問い合わせ</h2>
+        {!data.inquiries.length && <p className="fine">お問い合わせはありません。</p>}
+        {data.inquiries.map(inquiry => <details className="admin-row admin-post" key={inquiry.id}>
+          <summary>
+            <ChevronRight size={16} aria-hidden />
+            <span className="admin-post-heading">
+              <strong>{inquiry.subject}</strong>
+              <span className="admin-post-meta">
+                <span>{inquiry.completed_at === null ? '未対応' : '対応済み'}</span>
+                <time dateTime={new Date(inquiry.created_at).toISOString()}>{new Date(inquiry.created_at).toLocaleString('ja-JP')}</time>
+                <span>{inquiry.notified_at !== null ? '通知済み' : inquiry.notification_attempts >= 5 || inquiry.created_at <= Date.now() - 23 * 3_600_000 ? '通知失敗' : '通知待ち'}</span>
+              </span>
+            </span>
+          </summary>
+          <div className="admin-record">
+            <p className="fine">受付番号 {inquiry.id}</p>
+            <a className="text-link" href={`mailto:${inquiry.email}`}>{inquiry.email}</a>
+            <p className="article-body">{inquiry.body}</p>
+            {inquiry.completed_at !== null && <p className="fine">対応完了 {new Date(inquiry.completed_at).toLocaleString('ja-JP')}</p>}
+            <div className="detail-actions">
+              <button className="button secondary" disabled={action.busy}
+                onClick={() => change(inquiry.completed_at === null ? 'complete_inquiry' : 'reopen_inquiry', inquiry.id)}>
+                {inquiry.completed_at === null ? '対応済みにする' : '未対応に戻す'}
+              </button>
+              {inquiry.completed_at !== null && <button className="button danger" disabled={action.busy} onClick={() => setConfirmation({
+                action: 'delete_inquiry', id: inquiry.id, text: '対応済みのお問い合わせと返信先を削除しますか？',
+              })}>削除</button>}
+            </div>
+          </div>
+        </details>)}
+      </div>
       {(offset > 0 || data.next !== null) && <div className="detail-actions admin-pagination">
         {offset > 0 && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(() => load(Math.max(0, offset - 30)))}>前のページ</button>}
         {data.next !== null && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(() => load(data.next!))}>次のページ</button>}
@@ -674,6 +744,7 @@ const policyContent: Record<string, { title: string; sections: [string, string][
     ['外部サービスの利用', 'サービスの運営に必要な業務の一部を外部事業者に委託し、その目的に必要な範囲で情報を取り扱うことがあります。また、利用者が外部アカウントによるログインを選択した場合は、本人確認に必要な情報を当該サービスとの間でやり取りします。'],
     ['第三者への提供', '取得した個人情報は、本人の同意がある場合や法令に基づく場合など、法令で認められる場合を除き、第三者に提供しません。'],
     ['保存と削除', '取得した情報は、利用目的に必要な期間保存し、不要になった情報は適切に削除します。アカウント削除後も、不正利用への対応や紛争の解決などに必要な記録を一部保持することがあります。'],
+    ['お問い合わせ', '個人情報の取り扱いに関するご質問や、ご自身の情報の開示・訂正・削除などのご相談は、お問い合わせフォームからご連絡ください。ご依頼の内容に応じて、本人確認をお願いする場合があります。'],
   ] },
   guidelines: { title: '投稿ガイドライン', sections: [
     ['分かりやすく、簡潔に', '結論と理由を、短く分かりやすい文章で伝えましょう。'],
@@ -691,6 +762,7 @@ export function Policies({ page }: { page: string }) {
   return <article><PageHeading icon={<Cloud size={26} />} title={policy.title} />
     <div className="panel form">{policy.sections.map(([title, content]) => <section key={title}>
       <h2>{title}</h2><p>{content}</p>
+      {page === 'privacy' && title === 'お問い合わせ' && <a href="#contact" className="text-link auth-link">お問い合わせフォームへ</a>}
     </section>)}
     </div>
     <a href="#sky" className="button secondary"><ArrowLeft size={16} />雑学の空へ</a>

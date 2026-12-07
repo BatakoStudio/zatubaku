@@ -4,9 +4,9 @@ import { api, getGuestId, readGuestIds, saveGuestIds, type Config, type FeedResp
 import type { Card, Post } from './content'
 import { CloudStream } from './cloud-stream'
 import { BakuProfile, BellyContours, Landscape, StarField } from './ui'
-import { AccountPanel, AdminPanel, Detail, HistoryPanel, Policies, PostsPanel, RegistrationPanel, RightsPanel } from './panels'
+import { AccountPanel, AdminPanel, ContactPanel, Detail, HistoryPanel, Policies, PostsPanel, RegistrationPanel, RightsPanel } from './panels'
 
-const guestConfig: Config = { auth: false, google: false, emailRegistration: false, recovery: false, turnstile: '' }
+const guestConfig: Config = { auth: false, google: false, emailRegistration: false, recovery: false, contact: false, turnstile: '' }
 
 function currentRoute() {
   return location.hash.slice(1) || 'sky'
@@ -221,8 +221,9 @@ export function App() {
           {route === 'mine' && (me ? <PostsPanel /> : <LoginLink />)}
           {route === 'admin' && (me?.admin ? <AdminPanel /> : <LoginLink />)}
           {route === 'rights' && <RightsPanel config={config} />}
+          {route === 'contact' && <ContactPanel config={config} />}
           {['terms', 'privacy', 'guidelines', 'ai'].includes(route) && <Policies page={route} />}
-          {articleId === undefined && !['history', 'account', 'register', 'recover', 'mine', 'admin', 'rights', 'terms', 'privacy', 'guidelines', 'ai'].includes(route) &&
+          {articleId === undefined && !['history', 'account', 'register', 'recover', 'mine', 'admin', 'rights', 'contact', 'terms', 'privacy', 'guidelines', 'ai'].includes(route) &&
             <section><h1>ページが見つかりません</h1><a className="button primary" href="#sky">雑学の空に戻る</a></section>}
         </div>
         {inBelly && <a href="#sky" className="belly-exterior" aria-label="お腹の外に出て雑学の空へ">
@@ -236,7 +237,7 @@ export function App() {
       <nav aria-label="サービス情報">
         {me && <a href="#mine"><Plus size={14} />投稿する</a>}
         <a href="#terms">利用規約</a><a href="#privacy">プライバシー</a><a href="#guidelines">投稿ガイドライン</a>
-        <a href="#rights">権利侵害の申出</a><a href="#ai">AI生成について</a>
+        <a href="#contact">お問い合わせ</a><a href="#rights">権利侵害の申出</a><a href="#ai">AI生成について</a>
       </nav>
     </footer>
     <div className={notice ? 'toast' : 'sr-only'} role="status" onAnimationEnd={() => setNotice('')}>{notice}</div>

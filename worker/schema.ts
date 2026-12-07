@@ -142,6 +142,29 @@ export const rightsClaims = sqliteTable('rights_claims', {
   createdAt: integer('created_at').notNull(),
 })
 
+export const inquiries = sqliteTable('inquiries', {
+  id: text('id').primaryKey(),
+  email: text('email').notNull(),
+  subject: text('subject').notNull(),
+  body: text('body').notNull(),
+  createdAt: integer('created_at').notNull(),
+  completedAt: integer('completed_at'),
+  notifiedAt: integer('notified_at'),
+  notificationAttempts: integer('notification_attempts').notNull().default(0),
+  notificationClaimedAt: integer('notification_claimed_at'),
+}, t => [index('inquiries_created').on(t.createdAt)])
+
+export const inquirySends = sqliteTable('inquiry_sends', {
+  id: text('id').primaryKey(),
+  emailHash: text('email_hash').notNull(),
+  ipHash: text('ip_hash').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, t => [
+  index('inquiry_sends_email').on(t.emailHash, t.createdAt),
+  index('inquiry_sends_ip').on(t.ipHash, t.createdAt),
+  index('inquiry_sends_created').on(t.createdAt),
+])
+
 export const settings = sqliteTable('settings', {
   name: text('name').primaryKey(),
   value: integer('value', { mode: 'boolean' }).notNull(),

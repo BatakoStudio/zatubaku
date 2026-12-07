@@ -7,6 +7,7 @@ import { z } from 'zod'
 import { categories, limits, reportReasons } from '../src/content'
 import { cardFields, publicFields, visible } from './access'
 import { authEnabled, createAuth, enabled, getOrigin, googleEnabled, type Bindings } from './auth'
+import { acceptInquiry, inquiriesEnabled, maintainInquiries, notifyInquiry } from './inquiries'
 import { generateTrivia } from './generate'
 import { mailEnabled, sendMail } from './mail'
 import { cleanRegistration, registrationCookie, registrationGrant, registrationMailLimit, releaseRegistration, sendRegistrationCode, verifyRegistrationCode, type EmailPurpose } from './registration'
@@ -133,6 +134,7 @@ app.get('/api/config', async c => c.json({
   turnstile: c.env.TURNSTILE_SITE_KEY || '',
   emailRegistration: emailAuthEnabled(c.env) && await enabled(c.env, 'registrations'),
   recovery: emailAuthEnabled(c.env),
+  contact: inquiriesEnabled(c.env),
 }))
 
 const registrationEmail = z.string().trim().max(254).toLowerCase().pipe(z.email())
@@ -474,6 +476,19 @@ app.post('/api/rights', async c => {
   return c.json({ ok: true }, 201)
 })
 
+app.post('/api/contact', async c => {
+  if (!inquiriesEnabled(c.env)) throw new HTTPException(503, { message: 'お問い合わせは現在準備中です。' })
+  const data = await input(c, z.object({
+    id: z.uuidv4(), email: z.string().trim().max(254).toLowerCase().pipe(z.email()),
+    subject: z.string().trim().min(1).max(100), body: z.string().trim().min(1).max(3000),
+    token: z.string().max(2048),
+  }))
+  await verifyTurnstile(c, data.token, 'contact')
+  await acceptInquiry(c.env, data, c.req.header('CF-Connecting-IP') ?? 'local')
+  await notifyInquiry(c.env, data.id)
+  return c.json({ ok: true }, 201)
+})
+
 app.get('/api/admin', async c => {
   await requireAdmin(c)
   const offset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('offset') || '0')
@@ -482,16 +497,17 @@ app.get('/api/admin', async c => {
     c.env.DB.prepare('SELECT id, post_id, reason, active, created_at FROM reports ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
     c.env.DB.prepare('SELECT id, post_link, email, details, created_at FROM rights_claims ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
     c.env.DB.prepare('SELECT name, value FROM settings'),
+    c.env.DB.prepare('SELECT id, email, subject, body, created_at, completed_at, notified_at, notification_attempts FROM inquiries ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
   ])
-  const [allPosts, allReports, claims, settings] = results.map(result => result.results)
-  return c.json({ posts: allPosts.slice(0, 30), reports: allReports.slice(0, 30), claims: claims.slice(0, 30), settings,
-    next: Math.max(allPosts.length, allReports.length, claims.length) > 30 ? offset + 30 : null })
+  const [allPosts, allReports, claims, settings, inquiries] = results.map(result => result.results)
+  return c.json({ posts: allPosts.slice(0, 30), reports: allReports.slice(0, 30), claims: claims.slice(0, 30), settings, inquiries: inquiries.slice(0, 30),
+    next: Math.max(allPosts.length, allReports.length, claims.length, inquiries.length) > 30 ? offset + 30 : null })
 })
 
 app.post('/api/admin', async c => {
   const admin = await requireAdmin(c)
   const data = await input(c, z.discriminatedUnion('action', [
-    z.object({ action: z.enum(['hide', 'publish', 'delete', 'dismiss', 'close_claim']), id: idSchema }),
+    z.object({ action: z.enum(['hide', 'publish', 'delete', 'dismiss', 'close_claim', 'complete_inquiry', 'reopen_inquiry', 'delete_inquiry']), id: idSchema }),
     z.object({ action: z.enum(['suspend', 'restore']), id: z.string().min(1).max(128) }),
     z.object({ action: z.literal('switch'), id: z.enum(['member_posts', 'registrations', 'ai']), value: z.boolean() }),
   ]))
@@ -516,6 +532,23 @@ app.post('/api/admin', async c => {
         prepare('INSERT INTO audit SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM reports WHERE id = ? AND active = 1)',
           crypto.randomUUID(), admin.id, data.action, data.id, now, data.id),
         prepare('UPDATE reports SET active = 0 WHERE id = ? AND active = 1', data.id),
+      ])
+      if (!updated.meta.changes) throw new HTTPException(404, { message: '対象が見つからないか、操作できません。' })
+      return c.json({ ok: true })
+    }
+    case 'complete_inquiry':
+    case 'reopen_inquiry':
+    case 'delete_inquiry': {
+      const condition = data.action === 'reopen_inquiry' ? 'completed_at IS NOT NULL' : 'completed_at IS NULL'
+      const mutation = data.action === 'delete_inquiry'
+        ? prepare('DELETE FROM inquiries WHERE id = ? AND completed_at IS NOT NULL', data.id)
+        : prepare(`UPDATE inquiries SET completed_at = ? WHERE id = ? AND ${condition}`,
+          data.action === 'complete_inquiry' ? now : null, data.id)
+      const auditCondition = data.action === 'delete_inquiry' ? 'completed_at IS NOT NULL' : condition
+      const [, updated] = await c.env.DB.batch([
+        prepare(`INSERT INTO audit SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM inquiries WHERE id = ? AND ${auditCondition})`,
+          crypto.randomUUID(), admin.id, data.action, data.id, now, data.id),
+        mutation,
       ])
       if (!updated.meta.changes) throw new HTTPException(404, { message: '対象が見つからないか、操作できません。' })
       return c.json({ ok: true })
@@ -547,7 +580,10 @@ app.all('/api/*', c => c.json({ error: 'ページが見つかりません。' },
 export default {
   fetch: app.fetch,
   async scheduled(event: ScheduledController, env: Bindings) {
-    if (event.cron === '*/15 * * * *') await cleanRegistration(env)
+    if (event.cron === '*/15 * * * *') {
+      await cleanRegistration(env)
+      await maintainInquiries(env)
+    }
     else if (event.scheduledTime > Date.now() - day) await generateTrivia(env, event.scheduledTime)
   },
 }
