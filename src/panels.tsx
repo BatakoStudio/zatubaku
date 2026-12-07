@@ -199,7 +199,7 @@ function PageHeading({ icon, title, children }: { icon: ReactNode; title: string
 
 function GoogleButton({ action }: { action: ReturnType<typeof useAction> }) {
   return <button className="button primary" disabled={action.busy} onClick={() => void action.run(async () => {
-    requireSuccess(await auth.signIn.social({ provider: 'google', callbackURL: '/#account', errorCallbackURL: '/#account' }),
+    requireSuccess(await auth.signIn.social({ provider: 'google', callbackURL: '/#sky', errorCallbackURL: '/#account' }),
       'Google ログインを開始できませんでした。')
   })}><LogIn size={18} />Googleで続ける</button>
 }
@@ -286,7 +286,7 @@ export function RegistrationPanel({ config, refreshMe, recovery = false }: {
           await registerPasskey(
             'パスキーを登録できませんでした。確認から10分を過ぎた場合は、メール確認からやり直してください。', true)
           await refreshMe()
-          location.hash = 'account'
+          location.hash = 'sky'
         })}><Fingerprint size={19} />パスキーを登録</button>
         <button type="button" className="button control auth-alternate" disabled={action.busy}
           onClick={() => setStage('email')}>メール確認からやり直す</button>
@@ -318,6 +318,7 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
         <button className="button secondary" disabled={action.busy} onClick={() => void action.run(async () => {
           requireSuccess(await auth.signIn.passkey(), 'パスキーでログインできませんでした。')
           await refreshMe()
+          location.hash = 'sky'
         })}><Fingerprint size={19} aria-hidden />パスキーでログイン</button>
         {config.recovery && <a href="#recover" className="text-link auth-link">パスキーを利用できない方</a>}
       </div>}
