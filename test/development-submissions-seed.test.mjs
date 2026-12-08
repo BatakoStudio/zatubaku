@@ -67,4 +67,30 @@ test('development submission seed creates management samples without sending mai
   assert.equal(db.prepare(`
     SELECT count(*) AS count FROM posts WHERE id = '4beac1b2-3b73-4e16-a3de-801c95b11101'
   `).get().count, 1)
+
+  // The admin API reads 31 rows to decide whether another 30-row page exists.
+  const paginationSamples = [
+    ['posts', "fingerprint GLOB 'development-pagination-[0-9][0-9]'"],
+    ['reports', "user_id GLOB 'development-pagination-reporter-[0-9][0-9]'"],
+    ['rights_claims', "email GLOB 'development-pagination-claimant-*@example.invalid'"],
+    ['inquiries', "email GLOB 'development-pagination-contact-*@example.invalid'"],
+  ]
+  for (const [table, predicate] of paginationSamples) {
+    const select = db.prepare(`SELECT id FROM ${table} WHERE ${predicate} ORDER BY created_at DESC, id LIMIT ? OFFSET ?`)
+    const first = select.all(31, 0)
+    const second = select.all(31, 30)
+    assert.equal(first.length, 31, `${table}: first page advertises a next page`)
+    const third = select.all(31, 60)
+    assert.equal(second.length, 31, `${table}: middle page has both a previous and a next page`)
+    assert.equal(third.length, 2, `${table}: the last page has exactly two samples after reseeding`)
+    assert.equal(new Set([...first.slice(0, 30), ...second.slice(0, 30), ...third].map(row => row.id)).size, 62)
+  }
+  for (const [table, predicate] of paginationSamples.slice(1)) {
+    assert.equal(db.prepare(`SELECT count(*) AS count FROM ${table}
+      WHERE ${predicate} AND notification_attempts = 5 AND notified_at IS NULL`).get().count, 62)
+  }
+  assert.equal(db.prepare(`
+    SELECT count(*) AS count FROM ai_reviews r JOIN posts p ON p.id = r.post_id
+    WHERE p.fingerprint GLOB 'development-pagination-[0-9][0-9]' AND r.state = 'superseded'
+  `).get().count, 62)
 })

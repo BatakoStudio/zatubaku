@@ -1008,6 +1008,8 @@ function AiOperations({ onRun }: { onRun: () => Promise<void> }) {
   </div>
 }
 
+type AdminConfirmation = { action: string; id: string; text: string; confirmLabel?: string }
+
 export function AdminPanel() {
   const [data, setData] = useState<AdminData>()
   const [offset, setOffset] = useState(0)
@@ -1020,7 +1022,7 @@ export function AdminPanel() {
   const [reportDecision, setReportDecision] = useState<{
     id: string; decision: 'accept' | 'reject' | null; alreadyHidden: boolean; unavailable: boolean
   } | null>(null)
-  const [confirmation, setConfirmation] = useState<{ action: string; id: string; text: string } | null>(null)
+  const [confirmation, setConfirmation] = useState<AdminConfirmation | null>(null)
   const action = useAction()
   async function load(page = offset, articlePage = articleOffset, kind = postKind, state = postState, sort = postSort,
     handling = reportHandling, reportState = reportPostState) {
@@ -1043,7 +1045,7 @@ export function AdminPanel() {
     }, '変更を保存しました。')
   }
 
-  function askConfirmation(value: { action: string; id: string; text: string }) {
+  function askConfirmation(value: AdminConfirmation) {
     action.clear()
     setConfirmation(value)
   }
@@ -1128,6 +1130,13 @@ export function AdminPanel() {
             const reviewChanged = post.review_title !== post.title || post.review_body !== post.body ||
               post.review_source !== post.source || post.review_category !== post.category ||
               JSON.stringify(reviewTags) !== JSON.stringify(postTags)
+            const reportHidden = post.status === 'report_hidden'
+            const hideLabel = reportHidden ? '非公開を維持する' : '非公開にする'
+            const showPublishNote = Boolean(post.can_publish && post.status !== 'deleted' &&
+              (post.status !== 'draft' || post.hide_at !== null))
+            const publishLabel = !post.can_publish ? '審査に出す'
+              : post.status === 'public' ? (post.hide_at !== null ? '自動非表示の予定を取り消す' : '公開を維持する')
+                : post.status === 'draft' ? '公開する' : '再公開する'
             return <details className="admin-case admin-post" key={post.id}>
               <summary>
                 <ChevronRight size={17} aria-hidden />
@@ -1205,28 +1214,29 @@ export function AdminPanel() {
                 {!!post.has_article && <div className="admin-case-actions">
                   <button className="button secondary" disabled={action.busy || post.status === 'deleted' || post.status === 'hidden'}
                     onClick={() => askConfirmation({
-                      action: 'hide', id: post.id, text: 'この投稿を管理者による非公開にしますか？',
-                    })}>
-                    {post.status === 'hidden' ? '管理者による非公開済み'
-                      : post.status === 'report_hidden' ? '管理者による非公開に切替'
-                        : '管理者が非公開にする'}
-                  </button>
+                      action: 'hide', id: post.id, confirmLabel: hideLabel,
+                      text: reportHidden ? 'この投稿を、通報が却下されても非公開のままにしますか？'
+                        : 'この投稿を非公開にしますか？',
+                    })}>{hideLabel}</button>
                   <button className="button secondary" disabled={action.busy || post.status === 'deleted' || (!post.can_publish && !(post.kind === 'ai' && post.status === 'draft' && !post.has_review))}
-                    onClick={() => change('publish', post.id)}>{!post.can_publish ? '審査に提出' : post.status === 'draft' ? '公開' : '再公開・通報を解除'}</button>
+                    aria-describedby={showPublishNote ? `publish-effect-${post.id}` : undefined}
+                    onClick={() => change('publish', post.id)}>{publishLabel}</button>
                   <button className="button danger" disabled={action.busy || post.status === 'deleted'} onClick={() => askConfirmation({
-                    action: 'delete', id: post.id, text: 'この投稿を削除しますか？',
-                  })}>削除</button>
+                    action: 'delete', id: post.id, text: 'この投稿を削除しますか？', confirmLabel: '削除する',
+                  })}>削除する</button>
                 </div>}
+                {!!post.has_article && showPublishNote &&
+                  <p className="fine" id={`publish-effect-${post.id}`}>未対応の通報がある場合、この操作ですべて却下されます。</p>}
               </div>
             </details>
           })}
         </div>
-        {(articleOffset > 0 || data.articleNext !== null) && <div className="detail-actions admin-pagination">
+        {(articleOffset > 0 || data.articleNext !== null) && <nav className="detail-actions admin-pagination" aria-label="コンテンツ一覧のページ送り">
           {articleOffset > 0 && <button className="button secondary" disabled={action.busy}
-            onClick={() => void action.run(() => load(offset, Math.max(0, articleOffset - 30)))}>前の記事</button>}
+            onClick={() => void action.run(() => load(offset, Math.max(0, articleOffset - 30)))}>前へ</button>}
           {data.articleNext !== null && <button className="button secondary" disabled={action.busy}
-            onClick={() => void action.run(() => load(offset, data.articleNext!))}>次の記事</button>}
-        </div>}
+            onClick={() => void action.run(() => load(offset, data.articleNext!))}>次へ</button>}
+        </nav>}
       </div>
       <div className="panel form admin-panel">
         <h2>通報</h2>
@@ -1476,14 +1486,14 @@ export function AdminPanel() {
           })}
         </div>
       </div>
-      {(offset > 0 || data.next !== null) && <div className="detail-actions admin-pagination">
-        {offset > 0 && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(() => load(Math.max(0, offset - 30)))}>前のページ</button>}
-        {data.next !== null && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(() => load(data.next!))}>次のページ</button>}
-      </div>}
+      {(offset > 0 || data.next !== null) && <nav className="detail-actions admin-pagination" aria-label="通報・権利侵害の申出・お問い合わせのページ送り">
+        {offset > 0 && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(() => load(Math.max(0, offset - 30)))}>前へ</button>}
+        {data.next !== null && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(() => load(data.next!))}>次へ</button>}
+      </nav>}
     </>}
     {confirmation && <Modal title={confirmation.text} onClose={() => setConfirmation(null)}>
       <Notice text={action.message} />
-      <button className="button danger" disabled={action.busy} onClick={() => change(confirmation.action, confirmation.id)}>確定する</button>
+      <button className="button danger" disabled={action.busy} onClick={() => change(confirmation.action, confirmation.id)}>{confirmation.confirmLabel ?? '確定する'}</button>
     </Modal>}
     {reportDecision && <Modal title="通報への対応を選択" onClose={() => !action.busy && setReportDecision(null)}>
       <p className="fine">受け入れるか却下するか、どちらか一方を選んで確定してください。</p>
