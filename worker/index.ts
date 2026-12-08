@@ -777,7 +777,12 @@ app.get('/api/admin', async c => {
           ELSE p.status
         END AS post_status,
         p.author_id, p.category AS post_category, p.tags AS post_tags, p.source AS post_source,
-        p.hide_at AS post_hide_at
+        p.hide_at AS post_hide_at,
+        (p.kind = 'official' OR p.reviewed_version = p.content_version)
+          AND (p.source != '' OR p.kind = 'ai') AND p.body != ''
+          AND (p.kind != 'member' OR p.author_id IS NOT NULL) AS post_can_publish,
+        (SELECT count(*) FROM reports active_reports WHERE active_reports.post_id = p.id AND active_reports.active = 1)
+          AS active_report_count
       FROM reports r LEFT JOIN posts p ON p.id = r.post_id
       WHERE (?3 = 'all' OR (?3 = 'needs_review' AND r.active = 1) OR (?3 = 'reviewed' AND r.active = 0)
         OR (?3 = 'accepted' AND r.active = 0 AND r.resolution = 'accepted')
@@ -807,7 +812,7 @@ app.get('/api/admin', async c => {
 app.post('/api/admin', async c => {
   const admin = await requireAdmin(c)
   const data = await input(c, z.discriminatedUnion('action', [
-    z.object({ action: z.enum(['hide', 'hide_report', 'publish', 'delete', 'dismiss', 'close_claim', 'complete_inquiry', 'reopen_inquiry', 'delete_inquiry']), id: idSchema }),
+    z.object({ action: z.enum(['hide', 'hide_report', 'reopen_report', 'republish_report', 'publish', 'delete', 'dismiss', 'close_claim', 'complete_inquiry', 'reopen_inquiry', 'delete_inquiry']), id: idSchema }),
     z.object({ action: z.enum(['suspend', 'restore']), id: z.string().min(1).max(128) }),
     z.object({ action: z.literal('switch'), id: z.enum(['member_posts', 'registrations', 'ai']), value: z.boolean() }),
   ]))
@@ -830,6 +835,48 @@ app.post('/api/admin', async c => {
             AND posts.status = 'hidden' AND posts.hidden_reason = 'admin')`, now, data.id),
       ])
       if (!resolved.meta.changes) throw new HTTPException(404, { message: '対象が見つからないか、操作できません。' })
+      return c.json({ ok: true })
+    }
+    case 'reopen_report': {
+      const [, reopened] = await c.env.DB.batch([
+        prepare(`INSERT INTO audit SELECT ?, ?, 'reopen_report', ?, ?
+          WHERE EXISTS (SELECT 1 FROM reports WHERE id = ? AND active = 0)`,
+        crypto.randomUUID(), admin.id, data.id, now, data.id),
+        prepare('UPDATE reports SET active = 1, resolution = NULL, resolved_at = NULL WHERE id = ? AND active = 0', data.id),
+      ])
+      if (!reopened.meta.changes) throw new HTTPException(404, { message: '対象が見つからないか、操作できません。' })
+      return c.json({ ok: true })
+    }
+    case 'republish_report': {
+      const report = await c.env.DB.prepare(`
+        SELECT p.id FROM reports r JOIN posts p ON p.id = r.post_id
+        WHERE r.id = ? AND r.active = 0 AND p.status != 'deleted'
+          AND (p.kind = 'official' OR p.reviewed_version = p.content_version)
+          AND (p.source != '' OR p.kind = 'ai') AND p.body != ''
+          AND (p.kind != 'member' OR p.author_id IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM reports WHERE post_id = p.id AND active = 1)
+      `).bind(data.id).first<{ id: string }>()
+      if (!report) throw new HTTPException(409, { message: '対応済みの通報がなく、公開可能な投稿のみ再公開できます。' })
+      const [, published, rejected] = await c.env.DB.batch([
+        prepare(`INSERT INTO audit SELECT ?, ?, 'republish_report', ?, ?
+          WHERE EXISTS (SELECT 1 FROM reports WHERE id = ? AND active = 0)`,
+        crypto.randomUUID(), admin.id, data.id, now, data.id),
+        prepare(`UPDATE posts SET status = 'public', hidden_reason = NULL, updated_at = ?,
+          hide_at = NULL, moderation_reason = NULL
+          WHERE id = ? AND status != 'deleted'
+            AND (kind = 'official' OR reviewed_version = content_version)
+            AND (source != '' OR kind = 'ai') AND body != ''
+            AND (kind != 'member' OR author_id IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM reports WHERE post_id = posts.id AND active = 1)`,
+        now, report.id),
+        prepare(`UPDATE reports SET resolution = 'rejected', resolved_at = ?
+          WHERE id = ? AND active = 0
+            AND EXISTS (SELECT 1 FROM posts WHERE id = reports.post_id AND status = 'public' AND hide_at IS NULL)`,
+        now, data.id),
+      ])
+      if (!published.meta.changes || !rejected.meta.changes) {
+        throw new HTTPException(409, { message: '投稿を再公開できません。通報状態を更新して再試行してください。' })
+      }
       return c.json({ ok: true })
     }
     case 'hide':

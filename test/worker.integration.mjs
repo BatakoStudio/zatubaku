@@ -577,7 +577,23 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.deepEqual(await DB.prepare('SELECT status, hidden_reason FROM posts WHERE id = ?').bind(id).first(),
     { status: 'hidden', hidden_reason: 'admin' })
   const manuallyResolvedReport = await (await call('admin?reportState=hidden', { cookie: staff })).json()
-  assert.equal(manuallyResolvedReport.reports.find(report => report.id === reportedPost.id).post_status, 'hidden')
+  assert.equal(manuallyResolvedReport.reports.find(report => report.post_id === id).post_status, 'hidden')
+  assert.equal((await call('admin', {
+    method: 'POST', cookie: staff, body: { action: 'reopen_report', id: reportedPost.id },
+  })).status, 200)
+  assert.deepEqual(await DB.prepare('SELECT active, resolution FROM reports WHERE id = ?').bind(reportedPost.id).first(),
+    { active: 1, resolution: null })
+  assert.equal((await call('admin', {
+    method: 'POST', cookie: staff, body: { action: 'republish_report', id: reportedPost.id },
+  })).status, 409)
+  assert.equal((await call('admin', {
+    method: 'POST', cookie: staff, body: { action: 'dismiss', id: reportedPost.id },
+  })).status, 200)
+  assert.equal((await call('admin', {
+    method: 'POST', cookie: staff, body: { action: 'republish_report', id: reportedPost.id },
+  })).status, 200)
+  assert.deepEqual(await DB.prepare('SELECT status, hidden_reason, hide_at FROM posts WHERE id = ?').bind(id).first(),
+    { status: 'public', hidden_reason: null, hide_at: null })
   assert.equal((await call('admin', {
     method: 'POST', cookie: staff, body: { action: 'hide', id },
   })).status, 200)

@@ -860,6 +860,7 @@ type AdminData = {
     post_title: string | null; post_body: string | null; post_kind: string | null
     post_status: string | null; author_id: string | null; post_category: string | null
     post_tags: string | null; post_source: string | null; post_hide_at: number | null
+    post_can_publish: number | null; active_report_count: number | null
   }[]
   claims: { id: string; post_link: string; email: string; details: string; created_at: number; notified_at: number | null; notification_attempts: number }[]
   inquiries: { id: string; email: string; subject: string; body: string; created_at: number; completed_at: number | null; notified_at: number | null; notification_attempts: number }[]
@@ -1042,6 +1043,11 @@ export function AdminPanel() {
     }, '変更を保存しました。')
   }
 
+  function askConfirmation(value: { action: string; id: string; text: string }) {
+    action.clear()
+    setConfirmation(value)
+  }
+
   return <section className="admin-page">
     <PageHeading icon={<Settings size={24} />} title="運用管理" />
     <Notice text={action.message} />
@@ -1069,7 +1075,7 @@ export function AdminPanel() {
         const values = new FormData(event.currentTarget)
         const operation = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null
         if (operation?.value === 'restore') change('restore', String(values.get('id')))
-        else setConfirmation({ action: 'suspend', id: String(values.get('id')), text: 'このアカウントを停止しますか？' })
+        else askConfirmation({ action: 'suspend', id: String(values.get('id')), text: 'このアカウントを停止しますか？' })
       }}>
         <h2>アカウント停止</h2>
         <label>ユーザーID<input name="id" required list="author-ids" />
@@ -1198,7 +1204,7 @@ export function AdminPanel() {
                 </div>
                 {!!post.has_article && <div className="admin-case-actions">
                   <button className="button secondary" disabled={action.busy || post.status === 'deleted' || post.status === 'hidden'}
-                    onClick={() => setConfirmation({
+                    onClick={() => askConfirmation({
                       action: 'hide', id: post.id, text: 'この投稿を管理者による非公開にしますか？',
                     })}>
                     {post.status === 'hidden' ? '管理者による非公開済み'
@@ -1207,7 +1213,7 @@ export function AdminPanel() {
                   </button>
                   <button className="button secondary" disabled={action.busy || post.status === 'deleted' || (!post.can_publish && !(post.kind === 'ai' && post.status === 'draft' && !post.has_review))}
                     onClick={() => change('publish', post.id)}>{!post.can_publish ? '審査に提出' : post.status === 'draft' ? '公開' : '再公開・通報を解除'}</button>
-                  <button className="button danger" disabled={action.busy || post.status === 'deleted'} onClick={() => setConfirmation({
+                  <button className="button danger" disabled={action.busy || post.status === 'deleted'} onClick={() => askConfirmation({
                     action: 'delete', id: post.id, text: 'この投稿を削除しますか？',
                   })}>削除</button>
                 </div>}
@@ -1256,6 +1262,7 @@ export function AdminPanel() {
           {data.reports.map(report => {
             const postTags = parsePostTags(report.post_tags)
             const hideDeadline = reportHideDeadline(report)
+            const hasActiveReports = (report.active_report_count ?? 0) > 0
             const notificationStatus = report.notified_at !== null
               ? { label: 'メール通知済み', status: 'public', description: '管理者へのメール通知は送信済みです。' }
               : report.notification_attempts >= 5
@@ -1320,14 +1327,33 @@ export function AdminPanel() {
                   <span>通報ID <code>{report.id}</code></span>
                 </div>
                 <div className="admin-case-actions">
-                  <button className="button secondary" onClick={() => setReportDecision({
-                    id: report.id,
-                    decision: null,
-                    alreadyHidden: report.post_status === 'hidden' || report.post_status === 'report_hidden',
-                    unavailable: report.post_status === null || report.post_status === 'deleted',
-                  })} disabled={action.busy || !report.active}>
-                    {report.active ? '通報への対応を選ぶ' : '管理者確認済み'}
-                  </button>
+                  {report.active
+                    ? <button className="button secondary" onClick={() => setReportDecision({
+                      id: report.id,
+                      decision: null,
+                      alreadyHidden: report.post_status === 'hidden' || report.post_status === 'report_hidden',
+                      unavailable: report.post_status === null || report.post_status === 'deleted',
+                    })} disabled={action.busy}>通報への対応を選ぶ</button>
+                    : <>
+                      <button className="button secondary" disabled={action.busy} onClick={() => askConfirmation({
+                        action: 'reopen_report', id: report.id,
+                        text: '管理者対応を取り消して通報を確認待ちに戻しますか？投稿状態は維持します。',
+                      })}>対応を取り消して再確認待ちに戻す</button>
+                      {(report.post_status === 'hidden' || report.post_status === 'report_hidden') && <button
+                        className="button secondary"
+                        disabled={action.busy || report.post_can_publish !== 1 || hasActiveReports}
+                        onClick={() => askConfirmation({
+                          action: 'republish_report', id: report.id,
+                          text: report.resolution === 'rejected'
+                            ? 'この投稿を再公開しますか？'
+                            : '通報を却下として記録し、この投稿を再公開しますか？',
+                        })}>
+                        {hasActiveReports ? '未対応の通報があるため再公開できません'
+                          : report.post_can_publish !== 1 ? '投稿を再公開できません'
+                            : report.resolution === 'rejected' ? '投稿を再公開'
+                              : '通報を却下して再公開'}
+                      </button>}
+                    </>}
                 </div>
               </div>
             </details>
@@ -1376,7 +1402,7 @@ export function AdminPanel() {
                   <span>連絡先 <a className="text-link" href={`mailto:${claim.email}`}>{claim.email}</a></span>
                 </div>
                 <div className="admin-case-actions">
-                  <button className="button danger" disabled={action.busy} onClick={() => setConfirmation({
+                  <button className="button danger" disabled={action.busy} onClick={() => askConfirmation({
                     action: 'close_claim', id: claim.id, text: '対応済みの申出と連絡先を削除しますか？',
                   })}>対応済みにして削除</button>
                 </div>
@@ -1441,7 +1467,7 @@ export function AdminPanel() {
                     onClick={() => change(inquiry.completed_at === null ? 'complete_inquiry' : 'reopen_inquiry', inquiry.id)}>
                     {inquiry.completed_at === null ? '対応済みにする' : '未対応に戻す'}
                   </button>
-                  {inquiry.completed_at !== null && <button className="button danger" disabled={action.busy} onClick={() => setConfirmation({
+                  {inquiry.completed_at !== null && <button className="button danger" disabled={action.busy} onClick={() => askConfirmation({
                     action: 'delete_inquiry', id: inquiry.id, text: '対応済みのお問い合わせと返信先を削除しますか？',
                   })}>削除</button>}
                 </div>
