@@ -492,9 +492,17 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 .admin-post[open] summary > svg { transform: rotate(90deg); }
 .admin-post-heading { display: grid; min-width: 0; gap: 6px; line-height: 1.5; }
 .admin-post-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; color: var(--muted); font-size: .76rem; }
-.admin-badge { padding: 2px 8px; border-radius: 999px; background: var(--lilac); color: var(--lilac-ink); }
+.admin-badge {
+  display: inline-flex; align-items: center; width: fit-content; padding: 2px 8px;
+  border-radius: 999px; background: var(--lilac); color: var(--lilac-ink);
+  font-size: .72rem; font-weight: 720; line-height: 1.45; white-space: nowrap;
+}
 .admin-badge[data-status="public"] { background: var(--mint); color: var(--mint-ink); }
-.admin-badge:is([data-status="hidden"], [data-status="deleted"]) { background: var(--peach); color: var(--peach-ink); }
+.admin-badge:is([data-status="approved"]) { background: var(--mint); color: var(--mint-ink); }
+.admin-badge:is([data-status="hidden"], [data-status="deleted"], [data-status="rejected"], [data-status="failed"]) {
+  background: var(--peach); color: var(--peach-ink);
+}
+.admin-badge[data-status="held"] { background: var(--soft); color: var(--muted); }
 .admin-record { display: grid; gap: 8px; }
 .admin-record .article-body { margin: 0; }
 .admin-record > .button { margin-top: 4px; }

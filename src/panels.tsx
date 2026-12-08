@@ -1057,7 +1057,9 @@ export function AdminPanel() {
               <span className="admin-post-meta">
                 <span className="admin-badge" data-status={post.status}>{adminArticleStates[post.status] ?? post.status}</span>
                 {post.kind === 'ai' && <span>AI生成</span>}
-                {post.review_state && <span>{adminArticleStates[post.review_state] ?? post.review_state}</span>}
+                {post.review_state && <span className="admin-badge" data-status={post.review_state}>
+                  {adminArticleStates[post.review_state] ?? post.review_state}
+                </span>}
                 <time dateTime={new Date(post.activity_at).toISOString()}>{new Date(post.activity_at).toLocaleString('ja-JP')}</time>
                 {post.hide_at !== null && <span>公開期限 {new Date(post.hide_at).toLocaleString('ja-JP')}</span>}
               </span>
