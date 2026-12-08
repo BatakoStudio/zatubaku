@@ -7,6 +7,7 @@ import { drizzle } from 'drizzle-orm/d1'
 import { authSchema } from './schema'
 import { claimRecovery, claimRegistration, registrationGrant } from './registration'
 import { disclosureForUser } from './disclosure'
+import { configuredOrigins, requestOrigin } from './origins'
 
 export interface Bindings {
   DB: D1Database
@@ -15,6 +16,7 @@ export interface Bindings {
   ARTICLE_REVIEW?: Workflow<{ id: string }>
   READ_LIMIT: RateLimit
   WRITE_LIMIT: RateLimit
+  APP_ORIGINS?: string
   APP_ORIGIN?: string
   DEV_REVIEW_LIMIT_OVERRIDE?: string
   BETTER_AUTH_SECRET?: string
@@ -30,7 +32,11 @@ export interface Bindings {
 }
 
 export function getOrigin(env: Bindings) {
-  return new URL(env.APP_ORIGIN || 'http://localhost:5173')
+  return configuredOrigins(env)[0]
+}
+
+export function getRequestOrigin(env: Bindings, request: Request) {
+  return requestOrigin(configuredOrigins(env, import.meta.env?.DEV), request.url)
 }
 
 export function googleEnabled(env: Bindings) {
@@ -52,7 +58,8 @@ export function createAuth(
   onRegistrationClaim?: (grant: NonNullable<Awaited<ReturnType<typeof registrationGrant>>>) => void,
 ) {
   if (!authEnabled(env)) return null
-  const origin = getOrigin(env)
+  const origin = getRequestOrigin(env, request)
+  if (!origin) return null
   let registrationPurpose: 'registration' | 'recovery' | undefined
   let userCreated = false
   const googleOptions = {

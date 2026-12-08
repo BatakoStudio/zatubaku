@@ -7,7 +7,7 @@ import { z } from 'zod'
 import { adminSections } from '../src/admin-sections'
 import { categories, limits, reportReasons } from '../src/content'
 import { cardFields, publicFields, visible } from './access'
-import { authEnabled, createAuth, enabled, getOrigin, googleEnabled, type Bindings } from './auth'
+import { authEnabled, createAuth, enabled, getOrigin, getRequestOrigin, googleEnabled, type Bindings } from './auth'
 import { acceptInquiry, inquiriesEnabled, maintainInquiries, notifySubmission } from './inquiries'
 import { dispatchReviews, editorialTick, generateOnDemand, providerLimitReached } from './editorial'
 import { modelSchema, models as candidateModels, probeModel, selectableModels, utcDay, dayMs } from './ai-models'
@@ -21,7 +21,7 @@ import { findProhibitedPostText, type ModerationMatch } from './moderation-filte
 import { eats, posts, profiles, reports, rightsClaims } from './schema'
 
 type Identity = NonNullable<Awaited<ReturnType<NonNullable<ReturnType<typeof createAuth>>['api']['getSession']>>>['user']
-type App = { Bindings: Bindings }
+type App = { Bindings: Bindings; Variables: { requestOrigin: URL } }
 type RequestContext = Context<App>
 const app = new Hono<App>()
 const idSchema = z.uuid()
@@ -146,7 +146,9 @@ app.use('/api/*', async (c, next) => {
   c.header('Cache-Control', 'no-store')
   const method = c.req.method
   const read = method === 'GET' || method === 'HEAD'
-  if (!read && c.req.header('Origin') !== getOrigin(c.env).origin) throw originError()
+  const origin = getRequestOrigin(c.env, c.req.raw)
+  if (!origin || (!read && c.req.header('Origin') !== origin.origin)) throw originError()
+  c.set('requestOrigin', origin)
   const key = c.req.header('CF-Connecting-IP') ?? 'local'
   const limiter = read && !c.req.path.startsWith('/api/auth/') ? c.env.READ_LIMIT : c.env.WRITE_LIMIT
   if (limiter && !(await limiter.limit({ key })).success) {
@@ -208,7 +210,7 @@ for (const purpose of ['registration', 'recovery'] satisfies EmailPurpose[]) {
     if (!authEnabled(c.env) || (purpose === 'registration' && !await enabled(c.env, 'registrations'))) throw unavailable()
     const { email, code } = await input(c, z.object({ email: registrationEmail, code: z.string().regex(/^\d{6}$/) }))
     const result = await verifyRegistrationCode(c.env, email, code, purpose)
-    c.header('Set-Cookie', registrationCookie(result.status === 'verified' ? result.token : '', getOrigin(c.env).protocol === 'https:'))
+    c.header('Set-Cookie', registrationCookie(result.status === 'verified' ? result.token : '', c.var.requestOrigin.protocol === 'https:'))
     return c.json({ status: result.status })
   })
 }
@@ -243,7 +245,7 @@ app.on(['GET', 'POST'], ['/api/auth/*'], async c => {
     if (response.ok && claim) {
       // The Better Auth response may have immutable headers.
       const result = new Response(response.body, response)
-      result.headers.append('Set-Cookie', registrationCookie('', getOrigin(c.env).protocol === 'https:'))
+      result.headers.append('Set-Cookie', registrationCookie('', c.var.requestOrigin.protocol === 'https:'))
       return result
     }
     return response
@@ -257,7 +259,7 @@ app.on(['GET', 'POST'], ['/api/auth/*'], async c => {
         if (completed) c.executionCtx.waitUntil(sendMail(c.env, {
           to: email,
           subject: 'ザツバクのアカウント復旧が完了しました',
-          text: `アカウントの復旧が完了し、新しいパスキーが登録されました。心当たりがない場合は、メールアカウントを保護したうえで、ザツバクのアカウント画面から身に覚えのないパスキーを削除してください。\n${getOrigin(c.env).origin}/#account`,
+          text: `アカウントの復旧が完了し、新しいパスキーが登録されました。心当たりがない場合は、メールアカウントを保護したうえで、ザツバクのアカウント画面から身に覚えのないパスキーを削除してください。\n${c.var.requestOrigin.origin}/#account`,
         }).catch(() => { console.error('Account recovery notification failed') }))
       }
       await releaseRegistration(c.env, id, tokenHash)
@@ -598,7 +600,7 @@ async function verifyTurnstile(c: RequestContext, token: string, action: string)
     && c.env.TURNSTILE_SECRET === '1x0000000000000000000000000000000AA'
     && token === 'XXXX.DUMMY.TOKEN.XXXX'
     && result.hostname === 'example.com' && result.action === undefined
-  if (!localDummyResponse && (result.hostname !== getOrigin(c.env).hostname || result.action !== action)) throw originError()
+  if (!localDummyResponse && (result.hostname !== c.var.requestOrigin.hostname || result.action !== action)) throw originError()
 }
 
 app.post('/api/rights', async c => {
@@ -606,7 +608,7 @@ app.post('/api/rights', async c => {
     postLink: z.url().max(400), email: z.email().max(254), details: z.string().trim().min(10).max(1500), token: z.string().max(2048),
   }))
   const link = new URL(data.postLink)
-  if (link.origin !== getOrigin(c.env).origin || link.username || link.password ||
+  if (link.origin !== c.var.requestOrigin.origin || link.username || link.password ||
     !link.hash.startsWith('#post/') || !idSchema.safeParse(link.hash.slice(6)).success) {
     throw new HTTPException(400, { message: '共有ボタンで取得できる雑学のURLを入力してください。' })
   }

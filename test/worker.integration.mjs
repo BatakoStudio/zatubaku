@@ -86,7 +86,7 @@ test('the built Worker enforces access, moderation visibility, and contact form 
         ...database, database_id: crypto.randomUUID(), migrations_dir: resolve(output, database.migrations_dir),
       })),
       vars: {
-        APP_ORIGIN: origin, ADMIN_USER_EMAILS: 'staff-fixture@example.invalid', TURNSTILE_SITE_KEY: 'site-key-fixture',
+        APP_ORIGINS: origin + ',https://ipad.fixture.example.invalid', ADMIN_USER_EMAILS: 'staff-fixture@example.invalid', TURNSTILE_SITE_KEY: 'site-key-fixture',
         DEV_REVIEW_LIMIT_OVERRIDE: '1',
         BETTER_AUTH_SECRET: secret, TURNSTILE_SECRET: 'turnstile-secret-fixture',
         REGISTRATION_MAIL_HOURLY_LIMIT: '40', RESEND_API_KEY: 'resend-fixture', MAIL_FROM: 'sender@example.invalid', MAIL_REPLY_TO: 'reply@example.invalid',
@@ -168,6 +168,15 @@ test('the built Worker enforces access, moderation visibility, and contact form 
       method, headers, redirect: 'manual', body: body === undefined ? undefined : JSON.stringify(body),
     })
   }
+
+  await t.test('production build ignores additional development origins', async () => {
+    const alternate = 'https://ipad.fixture.example.invalid'
+    const response = await worker.fetch(alternate + '/api/registration/send', {
+      method: 'POST', headers: { Origin: alternate, 'Content-Type': 'application/json' }, body: '{}',
+    })
+    assert.equal(response.status, 403)
+    assert.deepEqual(await response.json(), { error: '操作元を確認できませんでした。' })
+  })
 
   async function items(path, options) {
     const response = await call(path, options)
