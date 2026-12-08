@@ -1,5 +1,6 @@
 import { categories } from '../src/content'
-import { generationPromptVersion, reviewPromptVersion, dayMs, reserveAI, utcDay, generateArticle, reviewArticle, article, modelError, stopAIForToday } from './ai-models'
+import { generationPromptVersion, dayMs, reserveAI, utcDay, generateArticle, reviewArticle, article, modelError, stopAIForToday } from './ai-models'
+import { reviewPromptVersion } from './moderation-policy'
 import type { Bindings } from './auth'
 import { fingerprint } from './fingerprint'
 
