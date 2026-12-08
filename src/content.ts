@@ -17,18 +17,19 @@ export interface Card {
   id: string
   title: string
   category: string
+  kind: 'official' | 'member' | 'ai'
 }
 
 export interface Post extends Card {
   body: string
   tags: string[]
   source: string
-  kind: 'official' | 'member' | 'ai'
 }
 
 export interface OwnPost extends Post {
   status: 'draft' | 'public' | 'hidden' | 'deleted'
   hideAt: number | null
   moderationReason: string | null
+  review: { state: string; reason: string | null; payload: Pick<Post, 'title' | 'body' | 'category' | 'tags' | 'source'> } | null
   biteCounts: { named: number; anonymous: number }
 }

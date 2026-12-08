@@ -661,3 +661,8 @@ h2 { font-size: 1.14rem; font-weight: 800; }
   0%, 100% { opacity: 0; }
   30%, 75% { opacity: 1; }
 }
+
+.cloud-category { display: inline-flex; align-items: center; gap: 5px; }
+.ai-badge { display: inline-flex; align-items: center; color: inherit; }
+
+.article-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: 12px; }

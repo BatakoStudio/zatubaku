@@ -11,6 +11,8 @@ import { disclosureForUser } from './disclosure'
 export interface Bindings {
   DB: D1Database
   AI?: Ai
+  ARTICLE_GENERATION?: Workflow<{ id: string }>
+  ARTICLE_REVIEW?: Workflow<{ id: string }>
   READ_LIMIT: RateLimit
   WRITE_LIMIT: RateLimit
   APP_ORIGIN?: string

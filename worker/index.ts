@@ -8,7 +8,9 @@ import { categories, limits, reportReasons } from '../src/content'
 import { cardFields, publicFields, visible } from './access'
 import { authEnabled, createAuth, enabled, getOrigin, googleEnabled, type Bindings } from './auth'
 import { acceptInquiry, inquiriesEnabled, maintainInquiries, notifySubmission } from './inquiries'
-import { generateTrivia } from './generate'
+import { dispatchReviews, editorialTick, generateOnDemand, providerLimitReached } from './editorial'
+import { modelSchema, selectableModels, reviewPromptVersion, utcDay, dayMs } from './ai-models'
+export { ArticleGenerationWorkflow, ArticleReviewWorkflow } from './editorial-workflows'
 import { mailEnabled, sendMail } from './mail'
 import { cleanRegistration, registrationCookie, registrationGrant, registrationMailLimit, releaseRegistration, sendRegistrationCode, verifyRegistrationCode, type EmailPurpose } from './registration'
 import { fingerprint } from './fingerprint'
@@ -19,7 +21,6 @@ type Identity = NonNullable<Awaited<ReturnType<NonNullable<ReturnType<typeof cre
 type App = { Bindings: Bindings }
 type RequestContext = Context<App>
 const app = new Hono<App>()
-const day = 86_400_000
 const idSchema = z.uuid()
 const originError = () => new HTTPException(403, { message: '操作元を確認できませんでした。' })
 const unavailable = () => new HTTPException(404, { message: '雑学が見つかりません。' })
@@ -35,6 +36,7 @@ const postInput = z.object({
   tags: z.array(z.string().trim().min(1).max(20)).max(limits.tags),
   source: z.string().trim().max(400),
   status: z.enum(['public', 'draft']),
+  requestId: z.uuidv4().optional(),
 }).refine(data => data.status === 'draft' || data.body.length > 0)
   .refine(data => data.status === 'draft' && !data.source || httpsSource.safeParse(data.source).success,
   '公開する雑学には HTTPS の情報源が必要です。')
@@ -114,6 +116,7 @@ app.onError((error, c) => {
   if (error instanceof HTTPException) return c.json({ error: error.message }, error.status)
   let cause: Error = error
   while (cause.cause instanceof Error && cause.cause !== cause) cause = cause.cause
+  if (cause.message.includes('review_submission_limit')) return c.json({ error: '審査の提出上限に達しました。時間をおいてお試しください。' }, 429)
   if (cause.message.includes('post_daily_limit')) return c.json({ error: '本日の新規投稿上限に達しました。' }, 429)
   if (cause.message.includes('report_daily_limit')) return c.json({ error: '本日の通報上限に達しました。' }, 429)
   if (cause.message.includes('report_ineligible')) return c.json({ error: 'この雑学を通報できません。' }, 400)
@@ -386,33 +389,52 @@ app.get('/api/mine', async c => {
   const offset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('offset') || '0')
   const rows = await db(c).select({
     ...getTableColumns(posts),
+    review: sql<string | null>`(SELECT json_object('state', state, 'reason', reason, 'payload', json(payload))
+      FROM ai_reviews WHERE post_id = ${posts.id} AND kind = 'member' AND state != 'superseded' AND (version = posts.content_version OR published_at IS NOT NULL)
+      ORDER BY created_at DESC, rowid DESC LIMIT 1)`,
     namedBites: sql<number>`(SELECT count(*) FROM eats WHERE eats.post_id = ${posts.id})`,
     anonymousBites: sql<number>`(SELECT count(*) FROM guest_eats WHERE guest_eats.post_id = ${posts.id})`,
   }).from(posts).where(and(eq(posts.authorId, user.id), sql`${posts.status} != 'deleted'`))
     .orderBy(desc(posts.createdAt), asc(posts.id)).limit(31).offset(offset)
-  const items = rows.slice(0, 30).map(({ namedBites, anonymousBites, ...post }) => ({
-    ...post, biteCounts: { named: namedBites, anonymous: anonymousBites },
+  const items = rows.slice(0, 30).map(({ namedBites, anonymousBites, review, ...post }) => ({
+    ...post, review: review ? JSON.parse(review) : null, biteCounts: { named: namedBites, anonymous: anonymousBites },
   }))
   return c.json({ items, next: rows.length > 30 ? offset + 30 : null })
 })
 
+
+function enqueueMemberReview(c: RequestContext, userId: string, postId: string, reviewId: string, data: z.output<typeof postInput>, now: number) {
+  const { title, body, category, tags, source } = data
+  return c.env.DB.prepare(`
+    INSERT INTO ai_reviews (id, post_id, version, kind, model, prompt_version, payload, created_at)
+    SELECT ?, p.id, p.content_version, 'member', s.review_model, ?, ?, ?
+    FROM posts p CROSS JOIN ai_settings s
+    WHERE p.id = ? AND p.author_id = ? AND ${editablePost}
+  `).bind(reviewId, reviewPromptVersion, JSON.stringify({ title, body, category, tags, source }), now, postId, userId)
+}
 
 app.post('/api/mine', async c => {
   const user = await identity(c, true)
   if (!(await enabled(c.env, 'member_posts'))) throw originError()
   const data = await input(c, postInput, '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。')
   const now = Date.now()
-  const id = crypto.randomUUID()
+  const id = data.requestId ?? crypto.randomUUID()
+  if (data.requestId) {
+    const existing = await c.env.DB.prepare('SELECT author_id FROM posts WHERE id = ?').bind(id).first<{ author_id: string }>()
+    if (existing?.author_id === user.id) return c.json({ id }, 201)
+    if (existing) throw originError()
+  }
   const titleFingerprint = await fingerprint(data.title)
-  await c.env.DB.batch([
+  const write = [
     c.env.DB.prepare(`
-      INSERT INTO posts (
-        id, author_id, kind, status, title, body, category, tags, source, fingerprint, hide_at, moderation_reason, created_at, updated_at
-      ) VALUES (?, ?, 'member', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
-    `).bind(id, user.id, data.status, data.title, data.body, data.category, JSON.stringify(data.tags),
+      INSERT INTO posts (id, author_id, kind, status, title, body, category, tags, source, fingerprint, created_at, updated_at)
+      VALUES (?, ?, 'member', 'draft', ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(id, user.id, data.title, data.body, data.category, JSON.stringify(data.tags),
       data.source, titleFingerprint, now, now),
     disclosureForUser(c.env.DB, c.req.raw, 'post_created', user.id, now, id),
-  ])
+  ]
+  if (data.status === 'public') write.push(enqueueMemberReview(c, user.id, id, id, data, now))
+  await c.env.DB.batch(write)
   return c.json({ id }, 201)
 })
 
@@ -422,16 +444,34 @@ app.put('/api/mine/:id', async c => {
   const id = parse(idSchema, c.req.param('id'))
   const data = await input(c, postInput, '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。')
   const now = Date.now()
-  const titleFingerprint = await fingerprint(data.title)
-  const [, updated] = await c.env.DB.batch([
-    disclosureForPost(c.env.DB, c.req.raw, 'post_edited', user.id, id, now),
-    c.env.DB.prepare(`
-      UPDATE posts SET title = ?, body = ?, category = ?, tags = ?, source = ?, status = ?, fingerprint = ?, updated_at = ?
-      WHERE id = ? AND author_id = ? AND ${editablePost}
-    `).bind(data.title, data.body, data.category, JSON.stringify(data.tags), data.source, data.status,
-      titleFingerprint, now, id, user.id),
-  ])
-  if (!updated.meta.changes) throw new HTTPException(409, { message: '公開制限中、または編集できない雑学です。' })
+  const disclosure = disclosureForPost(c.env.DB, c.req.raw, 'post_edited', user.id, id, now)
+  if (data.status === 'public') {
+    const reviewId = data.requestId ?? crypto.randomUUID()
+    if (data.requestId && await c.env.DB.prepare(`
+      SELECT 1 FROM ai_reviews r JOIN posts p ON p.id = r.post_id
+      WHERE r.id = ? AND p.id = ? AND p.author_id = ? AND r.kind = 'member'
+    `).bind(reviewId, id, user.id).first()) return c.json({ ok: true })
+    const [, , inserted] = await c.env.DB.batch([
+      disclosure,
+      c.env.DB.prepare(`
+        UPDATE ai_reviews SET state = 'superseded', finished_at = ? WHERE post_id = ? AND kind = 'member'
+          AND state IN ('queued', 'running') AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND author_id = ? AND ${editablePost})
+      `).bind(now, id, id, user.id),
+      enqueueMemberReview(c, user.id, id, reviewId, data, now),
+    ])
+    if (!inserted.meta.changes) throw new HTTPException(409, { message: '公開制限中、または編集できない雑学です。' })
+  } else {
+    const current = await c.env.DB.prepare('SELECT status FROM posts WHERE id = ? AND author_id = ?').bind(id, user.id).first<string>('status')
+    if (current === 'public') throw new HTTPException(409, { message: '公開中の雑学の編集は審査に提出してください。' })
+    const [, updated] = await c.env.DB.batch([
+      disclosureForPost(c.env.DB, c.req.raw, 'post_edited', user.id, id, now, 'draft'),
+      c.env.DB.prepare(`
+      UPDATE posts SET title = ?, body = ?, category = ?, tags = ?, source = ?, status = 'draft', fingerprint = ?, updated_at = ?
+      WHERE id = ? AND author_id = ? AND ${editablePost} AND status = 'draft'
+    `).bind(data.title, data.body, data.category, JSON.stringify(data.tags), data.source,
+      await fingerprint(data.title), now, id, user.id)])
+    if (!updated.meta.changes) throw new HTTPException(409, { message: '公開制限中、または編集できない雑学です。' })
+  }
   return c.json({ ok: true })
 })
 
@@ -515,11 +555,104 @@ app.post('/api/contact', async c => {
   return c.json({ ok: true }, 201)
 })
 
+app.get('/api/admin/ai', async c => {
+  await requireAdmin(c)
+  const day = utcDay()
+  const [config, counts, usage] = await c.env.DB.batch([
+    c.env.DB.prepare('SELECT * FROM ai_settings WHERE id = 1'),
+    c.env.DB.prepare(`
+      SELECT (SELECT count(*) FROM ai_generations WHERE day = ?1) attempts,
+        (SELECT count(*) FROM ai_generations WHERE day = ?1 AND state = 'generated') generated,
+        (SELECT count(*) FROM ai_reviews WHERE published_at >= ?2) published,
+        (SELECT count(*) FROM ai_reviews WHERE decision = 'rejected' AND finished_at >= ?2) rejected,
+        (SELECT count(*) FROM ai_reviews WHERE state IN ('queued','running')) pending,
+        (SELECT count(*) FROM ai_reviews WHERE state = 'failed' AND finished_at >= ?2) errors
+    `).bind(day, day * dayMs),
+    c.env.DB.prepare(`SELECT count(*) calls, coalesce(sum(neurons),0) neurons FROM ai_usage WHERE day = ? AND kind != 'provider_budget'`).bind(day),
+  ])
+  return c.json({ config: config.results[0], counts: counts.results[0], usage: usage.results[0], models: selectableModels })
+})
+
+app.post('/api/admin/ai', async c => {
+  const admin = await requireAdmin(c)
+  const change = await input(c, z.discriminatedUnion('action', [
+    z.object({ action: z.literal('count'), count: z.number().int().min(0).max(24) }),
+    z.object({ action: z.literal('save_model'), purpose: z.enum(['generation','review']), model: modelSchema }),
+  ]))
+  if (change.action === 'save_model' && !selectableModels[change.purpose].some(model => model === change.model)) {
+    throw new HTTPException(409, { message: 'この用途に対応するモデルを選んでください。' })
+  }
+  const column = change.action === 'count' ? 'daily_count' : change.purpose === 'generation' ? 'generation_model' : 'review_model'
+  const value = change.action === 'count' ? change.count : change.model
+  await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE ai_settings SET ${column} = ? WHERE id = 1`).bind(value),
+    c.env.DB.prepare('INSERT INTO audit VALUES (?, ?, ?, ?, ?)').bind(
+      crypto.randomUUID(), admin.id, 'ai_setting:' + column, String(value), Date.now()),
+  ])
+  return c.json({ ok: true })
+})
+
+app.post('/api/admin/ai/run', async c => {
+  const admin = await requireAdmin(c)
+  const { task } = await input(c, z.object({ task: z.enum(['generation', 'review']) }))
+  if (!c.env.AI || !c.env.ARTICLE_GENERATION || !c.env.ARTICLE_REVIEW) {
+    throw new HTTPException(503, { message: 'AIまたはWorkflowに接続できません。' })
+  }
+  const now = Date.now()
+  if (await providerLimitReached(c.env, now)) {
+    throw new HTTPException(429, { message: 'Cloudflareの本日のAI使用量上限に達しました。' })
+  }
+  if (task === 'generation') {
+    const id = await generateOnDemand(c.env, now, admin.id)
+    if (!id) throw new HTTPException(409, { message: '生成枠がないか、処理中の生成・優先審査があります。' })
+    return c.json({ id }, 202)
+  }
+  const count = await dispatchReviews(c.env, now)
+  if (!count) throw new HTTPException(409, { message: '今すぐ開始できる審査はありません。待機中の審査は実行枠が空き次第処理されます。' })
+  return c.json({ count }, 202)
+})
+
 app.get('/api/admin', async c => {
   await requireAdmin(c)
   const offset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('offset') || '0')
+  const kind = parse(z.enum(['all', 'ai', 'member', 'official']), c.req.query('kind') || 'all')
+  const state = parse(z.enum(['all', 'draft', 'public', 'hidden', 'deleted', 'queued', 'running',
+    'approved', 'rejected', 'held', 'failed', 'generation_queued', 'generation_running',
+    'generation_failed', 'generation_skipped', 'generation_generated']), c.req.query('state') || 'all')
+  const sort = parse(z.enum(['updated', 'newest', 'oldest']), c.req.query('sort') || 'updated')
+  const articleOffset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('articleOffset') || '0')
+  const order = { updated: 'activity_at DESC', newest: 'created_at DESC', oldest: 'created_at ASC' }[sort]
+  const now = Date.now()
   const results = await c.env.DB.batch([
-    c.env.DB.prepare('SELECT id, title, body, source, kind, status, author_id, hide_at FROM posts ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
+    c.env.DB.prepare(`
+      WITH articles AS (
+        SELECT p.id, p.title, p.body, p.source, p.kind, p.author_id, p.hide_at,
+          CASE WHEN p.status = 'public' AND p.hide_at <= ?1 THEN 'hidden' ELSE p.status END AS status,
+          (p.kind = 'official' OR p.reviewed_version = p.content_version) AS can_publish,
+          r.id IS NOT NULL AS has_review, r.state AS review_state, r.reason AS review_reason,
+          r.error AS review_error, r.model AS review_model, g.model AS generation_model, g.error AS generation_error,
+          g.state AS generation_state, p.created_at,
+          max(p.updated_at, coalesce(r.finished_at,r.created_at,0), coalesce(g.created_at,0)) AS activity_at,
+          1 AS has_article,
+          CASE WHEN r.kind = 'member' AND r.version = p.content_version THEN json_extract(r.payload, '$.title') END AS review_title,
+          CASE WHEN r.kind = 'member' AND r.version = p.content_version THEN json_extract(r.payload, '$.body') END AS review_body,
+          CASE WHEN r.kind = 'member' AND r.version = p.content_version THEN json_extract(r.payload, '$.source') END AS review_source
+        FROM posts p
+        LEFT JOIN ai_reviews r ON r.id = (
+          SELECT id FROM ai_reviews WHERE post_id = p.id AND state != 'superseded'
+          ORDER BY (state IN ('queued', 'running')) DESC, created_at DESC, id DESC LIMIT 1
+        )
+        LEFT JOIN ai_generations g ON g.post_id = p.id
+        WHERE ?2 = 'all' OR p.kind = ?2
+        UNION ALL
+        SELECT g.id, '', '', '', 'ai', NULL, NULL, 'generation_' || g.state,
+          0, 0, NULL, NULL, NULL, NULL, g.model, g.error, g.state, g.created_at, g.created_at, 0, NULL, NULL, NULL
+        FROM ai_generations g
+        WHERE ?2 IN ('all', 'ai') AND g.post_id IS NULL
+      )
+      SELECT * FROM articles WHERE ?3 = 'all' OR status = ?3 OR review_state = ?3 OR 'generation_' || generation_state = ?3
+      ORDER BY ${order}, id LIMIT 31 OFFSET ?4
+    `).bind(now, kind, state, articleOffset),
     c.env.DB.prepare('SELECT id, post_id, reason, active, created_at FROM reports ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
     c.env.DB.prepare('SELECT id, post_link, email, details, created_at, notified_at, notification_attempts FROM rights_claims ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
     c.env.DB.prepare('SELECT name, value FROM settings'),
@@ -527,7 +660,8 @@ app.get('/api/admin', async c => {
   ])
   const [allPosts, allReports, claims, settings, inquiries] = results.map(result => result.results)
   return c.json({ posts: allPosts.slice(0, 30), reports: allReports.slice(0, 30), claims: claims.slice(0, 30), settings, inquiries: inquiries.slice(0, 30),
-    next: Math.max(allPosts.length, allReports.length, claims.length, inquiries.length) > 30 ? offset + 30 : null })
+    articleNext: allPosts.length > 30 ? articleOffset + 30 : null,
+    next: Math.max(allReports.length, claims.length, inquiries.length) > 30 ? offset + 30 : null })
 })
 
 app.post('/api/admin', async c => {
@@ -546,12 +680,29 @@ app.post('/api/admin', async c => {
       changes = [prepare('UPDATE posts SET status = ?, updated_at = ?, moderation_reason = ? WHERE id = ? AND status != ?',
         data.action === 'hide' ? 'hidden' : 'deleted', now, '管理者による公開制限', data.id, 'deleted')]
       break
-    case 'publish':
+    case 'publish': {
+      const reviewed = await c.env.DB.prepare("SELECT 1 FROM posts WHERE id = ? AND (kind = 'official' OR reviewed_version = content_version)").bind(data.id).first()
+      if (!reviewed) {
+        const [, queued] = await c.env.DB.batch([
+          prepare(`INSERT INTO audit SELECT ?, ?, 'queue_ai_draft', id, ? FROM posts
+            WHERE id = ? AND kind = 'ai' AND status = 'draft'
+              AND NOT EXISTS (SELECT 1 FROM ai_reviews WHERE post_id = posts.id)`, crypto.randomUUID(), admin.id, now, data.id),
+          prepare(`INSERT INTO ai_reviews(id,post_id,version,kind,model,prompt_version,payload,created_at)
+            SELECT ?,p.id,p.content_version,'ai',s.review_model,?,
+              json_object('title',p.title,'body',p.body,'category',p.category,'tags',json(p.tags),'source',p.source), ?
+            FROM posts p CROSS JOIN ai_settings s WHERE p.id = ? AND p.kind = 'ai' AND p.status = 'draft'
+              AND NOT EXISTS (SELECT 1 FROM ai_reviews WHERE post_id = p.id)`,
+          crypto.randomUUID(), reviewPromptVersion, now, data.id),
+        ])
+        if (queued.meta.changes) return c.json({ ok: true })
+        throw new HTTPException(409, { message: '審査に合格した版のみ公開できます。' })
+      }
       changes = [
-        prepare("UPDATE posts SET status = 'public', updated_at = ?, hide_at = NULL, moderation_reason = NULL WHERE id = ? AND status != 'deleted' AND source != '' AND body != '' AND (kind != 'member' OR author_id IS NOT NULL)", now, data.id),
-        prepare("UPDATE reports SET active = 0 WHERE post_id = ? AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND status = 'public' AND hide_at IS NULL)", data.id, data.id),
+        prepare("UPDATE posts SET status = 'public', updated_at = ?, hide_at = NULL, moderation_reason = NULL WHERE id = ? AND status != 'deleted' AND (kind = 'official' OR reviewed_version = content_version) AND (source != '' OR kind = 'ai') AND body != '' AND (kind != 'member' OR author_id IS NOT NULL)", now, data.id),
+        prepare("UPDATE reports SET active = 0 WHERE post_id = ? AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND status = 'public' AND hide_at IS NULL AND (kind = 'official' OR reviewed_version = content_version))", data.id, data.id),
       ]
       break
+    }
     case 'dismiss': {
       // Check and record the transition in the same transaction as the update.
       const [, updated] = await c.env.DB.batch([
@@ -610,6 +761,13 @@ export default {
       await cleanRegistration(env)
       await maintainInquiries(env)
     }
-    else if (event.scheduledTime > Date.now() - day) await generateTrivia(env, event.scheduledTime)
+    if (event.cron === '* * * * *') {
+      if (Date.now() - event.scheduledTime > 2 * 60_000) return
+      if (Math.floor(event.scheduledTime / 60_000) % 15 === 0) {
+        await cleanRegistration(env)
+        await maintainInquiries(env)
+      }
+      await editorialTick(env, event.scheduledTime)
+    }
   },
 }

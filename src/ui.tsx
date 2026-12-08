@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, type CSSProperties, type ReactNode } from 'react'
-import { createLucideIcon, CircleHelp, FlaskConical, Leaf, PawPrint, Star, Utensils, X } from 'lucide-react'
+import { createLucideIcon, CircleHelp, FlaskConical, Leaf, PawPrint, Sparkles, Star, Utensils, X } from 'lucide-react'
 
 export const BakuProfile = createLucideIcon('BakuProfile', [
   ['path', { d: 'M4 19v-4a7 7 0 0 1 3-5.7L6.5 7a2 2 0 0 1 3.8-1.2l.8 2.2h1a6 6 0 0 1 5.6 3.8l1.2 3.1a2 2 0 0 0 2 1.1 2 2 0 0 1-.4 4h-2.6a6 6 0 0 1-4.6-2.1L12 16', key: 'outline' }],
@@ -9,6 +9,10 @@ export const BakuProfile = createLucideIcon('BakuProfile', [
 
 const icons = { 動物: PawPrint, 宇宙: Star, 科学: FlaskConical, 植物: Leaf, 食べ物: Utensils }
 const colors: Record<string, string> = { 動物: 'mint', 宇宙: 'lilac', 科学: 'peach', 植物: 'mint', 食べ物: 'peach' }
+
+export function AiBadge() {
+  return <span className="ai-badge" role="img" aria-label="AI生成" title="AI生成"><Sparkles size={13} aria-hidden /></span>
+}
 
 export function Category({ name }: { name: string }) {
   const Icon = icons[name as keyof typeof icons] ?? CircleHelp

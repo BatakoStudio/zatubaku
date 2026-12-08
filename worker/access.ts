@@ -5,6 +5,7 @@ export const cardFields = {
   id: posts.id,
   title: posts.title,
   category: posts.category,
+  kind: posts.kind,
 }
 
 export const publicFields = {
@@ -12,7 +13,6 @@ export const publicFields = {
   body: posts.body,
   tags: posts.tags,
   source: posts.source,
-  kind: posts.kind,
 }
 
 export function visible(now = Date.now()) {

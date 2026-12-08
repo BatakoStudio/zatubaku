@@ -1,3 +1,4 @@
+import { aiFixture, processReview } from './editorial-fixture.mjs'
 import assert from 'node:assert/strict'
 import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
@@ -79,6 +80,7 @@ test('the built Worker enforces access, moderation visibility, and contact form 
       compatibility_date: config.compatibility_date,
       compatibility_flags: config.compatibility_flags,
       assets: { ...config.assets, directory: resolve(output, config.assets.directory) },
+      workflows: config.workflows,
       // Exercise the build with fresh D1 storage and no Workers AI binding.
       d1_databases: config.d1_databases.map(database => ({
         ...database, database_id: crypto.randomUUID(), migrations_dir: resolve(output, database.migrations_dir),
@@ -145,7 +147,7 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.match(page.headers.get('Content-Security-Policy') ?? '', /frame-ancestors 'none'/)
   assert.match(await page.text(), /雑学を、バクバク。/)
   await worker.applyD1Migrations('DB')
-  const { DB } = await worker.getEnv()
+  const { DB, ARTICLE_REVIEW } = await worker.getEnv()
   const seedAuthenticators = await readFile(new URL('../db/seeds/passkey_authenticators.sql', import.meta.url), 'utf8')
   await DB.prepare(seedAuthenticators).run()
   const writer = await createLocalUser(DB, secret, 'writer-fixture')
@@ -226,11 +228,32 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     ip_address: '2001:db8::41', user_agent: 'post-edit-agent', cf_ray: 'post-edit-ray-NRT',
     action: 'post_edited', post_id: id,
   })
+  assert.equal((await call(`posts/${id}`)).status, 404)
+  assert.equal((await call('admin', { method: 'POST', cookie: staff, body: { action: 'publish', id } })).status, 409)
+  const queued = await DB.prepare("SELECT id FROM ai_reviews WHERE post_id = ? AND state = 'queued'").bind(id).first()
+  await processReview(aiFixture(DB).env, queued.id)
   assert.equal((await call(`posts/${id}`)).status, 200)
   assert.equal((await items('feed')).some(post => post.id === id), true)
   assert.equal((await call(`history/${id}`, { method: 'PUT', cookie: reader })).status, 200)
   assert.equal((await items('feed', { cookie: reader })).some(post => post.id === id), false)
   assert.equal((await items('history', { cookie: reader })).some(post => post.id === id), true)
+
+  const draftChange = { ...draft, body: '審査を通過するまで公開されない編集内容です。', status: 'public', requestId: crypto.randomUUID() }
+  await DB.prepare('UPDATE ai_reviews SET created_at = created_at - 61000').run()
+  assert.equal((await call(`mine/${id}`, { method: 'PUT', cookie: writer, body: draftChange })).status, 200)
+  assert.equal((await call(`mine/${id}`, { method: 'PUT', cookie: writer, body: draftChange })).status, 200)
+  assert.equal((await (await call(`posts/${id}`)).json()).body, draft.body)
+  assert.equal(await DB.prepare("SELECT count(*) AS n FROM ai_reviews WHERE post_id = ?").bind(id).first('n'), 2)
+  assert.equal((await call('admin/ai', { cookie: reader })).status, 403)
+  assert.equal((await call('admin/ai', { method: 'POST', cookie: reader, body: { action: 'count', count: 6 } })).status, 403)
+  assert.equal((await call('admin/ai', { method: 'POST', cookie: staff,
+    body: { action: 'save_model', purpose: 'review', model: 'unknown-model' } })).status, 400)
+  const originalModel = (await (await call('admin/ai', { cookie: staff })).json()).config.review_model
+  assert.equal((await call('admin/ai', { method: 'POST', cookie: staff,
+    body: { action: 'save_model', purpose: 'review', model: '@cf/qwen/qwen3-30b-a3b-fp8' } })).status, 409)
+  assert.equal((await (await call('admin/ai', { cookie: staff })).json()).config.review_model, originalModel)
+  assert.equal((await call('admin/ai', { method: 'POST', cookie: staff, body: { action: 'count', count: 6 } })).status, 200)
+  assert.equal((await (await call('admin/ai', { cookie: staff })).json()).config.daily_count, 6)
 
   const reported = await call(`posts/${id}/report`, {
     method: 'POST', cookie: reader, body: { reason: 'copyright', token: 'report-fixture' },
@@ -244,6 +267,18 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.equal((await call('admin', { method: 'POST', cookie: staff, body: { action: 'publish', id } })).status, 200)
   assert.equal((await call(`posts/${id}`)).status, 200)
   assert.equal((await items('history', { cookie: reader })).some(post => post.id === id), true)
+
+  const oldAiDraft = crypto.randomUUID()
+  await DB.prepare(`
+    INSERT INTO posts(id, kind, status, title, body, category, tags, source, fingerprint, created_at, updated_at)
+    VALUES (?, 'ai', 'draft', '旧AI下書き', '審査に提出する本文。', '科学', '[]', '', ?, 0, 0)
+  `).bind(oldAiDraft, oldAiDraft).run()
+  assert.equal((await call('admin', { method: 'POST', cookie: staff, body: { action: 'publish', id: oldAiDraft } })).status, 200)
+  assert.equal((await call(`posts/${oldAiDraft}`)).status, 404)
+  const aiOnly = await (await call('admin?kind=ai', { cookie: staff })).json()
+  assert.deepEqual(aiOnly.posts.map(post => post.id), [oldAiDraft])
+  const humanOnly = await (await call('admin?kind=member', { cookie: staff })).json()
+  assert.ok(humanOnly.posts.every(post => post.kind === 'member'))
 
   const claim = { postLink: origin + '/#post/' + id, email: 'sender@example.invalid', details: '権利侵害の申出を検証するための本文です。' }
   assert.equal((await call('rights', { method: 'POST', body: { ...claim, token: 'report-fixture' } })).status, 403)
@@ -718,6 +753,22 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.equal(await DB.prepare(
     "SELECT email FROM disclosure_records WHERE user_id = 'writer-fixture' AND action = 'post_created'",
   ).first('email'), 'writer-fixture@example.invalid')
+  await t.test('review Workflow can start with a durable job and defer when AI is unavailable', async () => {
+    const submitted = await call('mine', { method: 'POST', cookie: writer, body: { ...draft, status: 'public' } })
+    assert.equal(submitted.status, 201)
+    const { id: postId } = await submitted.json()
+    const reviewId = await DB.prepare('SELECT id FROM ai_reviews WHERE post_id = ?').bind(postId).first('id')
+    const instance = await ARTICLE_REVIEW.create({ id: reviewId, params: { id: reviewId } })
+    let status
+    for (let attempt = 0; attempt < 100; attempt++) {
+      status = await instance.status()
+      if (status.status === 'complete' || status.status === 'errored') break
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.equal(status.status, 'complete', JSON.stringify(status))
+    assert.equal(await DB.prepare('SELECT state FROM ai_reviews WHERE id = ?').bind(reviewId).first('state'), 'queued')
+    assert.equal((await call(`posts/${postId}`)).status, 404)
+  })
   const retained = await DB.prepare('SELECT COUNT(*) AS n FROM disclosure_records WHERE user_id = ?')
     .bind('writer-fixture').first('n')
   await DB.prepare('DELETE FROM session WHERE user_id = ?').bind('writer-fixture').run()

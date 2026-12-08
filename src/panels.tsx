@@ -1,8 +1,8 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowLeft, ArrowUpRight, ChevronRight, Cloud, ExternalLink, Fingerprint, Flag, Ghost, History, Mail, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
 import { api, auth, type Config, type Viewer } from './client'
 import { categories, limits, reportReasons, type Card, type OwnPost, type Post } from './content'
-import { BakuProfile, BiteIcon, Category, CloudShape, Modal, ReleasedCloud, Turnstile } from './ui'
+import { AiBadge, BakuProfile, BiteIcon, Category, CloudShape, Modal, ReleasedCloud, Turnstile } from './ui'
 
 function Notice({ text }: { text: string }) {
   return text ? <p className="form-message" role="status">{text}</p> : null
@@ -85,7 +85,8 @@ export function Detail({ id, history, me, config, fullPage = false, onClose, onE
   const content = <>
     {!post ? <p role="status">{error || '雑学を読み込んでいます…'}</p> : <article>
       <div className="detail-meta"><Category name={post.category} />
-        <span>{post.kind === 'ai' ? 'AI生成 · Zatubaku公式' : post.kind === 'official' ? 'Zatubaku公式' : 'ユーザー投稿'}</span>
+        {post.kind === 'ai' && <AiBadge />}
+        <span>{post.kind === 'member' ? 'ユーザー投稿' : 'Zatubaku公式'}</span>
       </div>
       <BiteCounts {...post.biteCounts} />
       <p className="article-body" id={fullPage ? 'trivia-body' : undefined}>{post.body}</p>
@@ -194,7 +195,10 @@ export function HistoryPanel({ me, guest, revision, onPeek }: {
       <ul className="card-list">{items.map(post => <li key={post.id}>
         <button className="panel row-card" onClick={() => onPeek(post.id)}>
           <Cloud className="history-card-icon" size={22} aria-hidden />
-          <span className="history-card-title"><Category name={post.category} /><span>{post.title}</span></span>
+          <span className="history-card-title">
+            <span className="cloud-category"><Category name={post.category} />{post.kind === 'ai' && <AiBadge />}</span>
+            <span>{post.title}</span>
+          </span>
           <ChevronRight size={18} aria-hidden />
         </button>
       </li>)}</ul> : !error && <div className="panel blank"><Cloud size={28} /><p>いま読める雑学はありません。</p></div>}
@@ -417,12 +421,19 @@ export function AccountPanel({ me, config, refreshMe }: { me: Viewer | null; con
   </section>
 }
 
+const reviewStateLabels: Record<string, string> = {
+  queued: '審査待ち', running: '審査中', approved: '合格', rejected: '修正が必要',
+  held: '判定保留', failed: '審査エラー', superseded: '新しい版に更新済み',
+  generated: '生成済み', skipped: '実行見送り',
+}
+
 export function PostsPanel() {
   const [posts, setPosts] = useState<OwnPost[]>([])
   const [edit, setEdit] = useState<OwnPost | 'new' | null>(null)
   const [next, setNext] = useState<number | null>(null)
   const [deleting, setDeleting] = useState<OwnPost | null>(null)
   const action = useAction()
+  const request = useRef<{ data: string; id: string } | null>(null)
   async function load(offset = 0) {
     const result = await api<{ items: OwnPost[]; next: number | null }>(`mine?offset=${offset}`)
     setPosts(previous => offset ? [...previous, ...result.items] : result.items)
@@ -430,6 +441,7 @@ export function PostsPanel() {
   }
   useEffect(() => { void action.run(() => load()) }, [])
   const current = edit === 'new' ? null : edit
+  const values = current?.review && current.review.state !== 'approved' ? current.review.payload : current
 
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -448,11 +460,15 @@ export function PostsPanel() {
       tags: String(data.get('tags')).split(/[,、]/).map(tag => tag.trim()).filter(Boolean),
       source: String(data.get('source')), status: publishing ? 'public' : 'draft',
     }
+    const serialized = JSON.stringify([current?.id, payload])
+    if (request.current?.data !== serialized) request.current = { data: serialized, id: crypto.randomUUID() }
+    const requestId = request.current.id
     void action.run(async () => {
-      await api(current ? `mine/${current.id}` : 'mine', current ? 'PUT' : 'POST', payload)
+      await api(current ? `mine/${current.id}` : 'mine', current ? 'PUT' : 'POST', { ...payload, requestId })
+      request.current = null
       setEdit(null)
       await load()
-    }, payload.status === 'draft' ? '下書きを保存しました。' : '雑学を公開しました。')
+    }, payload.status === 'draft' ? '下書きを保存しました。' : '公開審査に提出しました。')
   }
 
   return <section className="posts-page">
@@ -463,15 +479,15 @@ export function PostsPanel() {
     <Notice text={action.message} />
     {edit ? <form className="panel form post-editor" key={current?.id ?? 'new'} noValidate onSubmit={save}>
       <h2>{current ? '雑学を編集' : '雑学を投稿'}</h2>
-      <label>タイトル<input name="title" required maxLength={limits.title} defaultValue={current?.title} /></label>
-      <label>本文（公開時に必須）<textarea name="body" rows={7} maxLength={limits.body} defaultValue={current?.body} /></label>
-      <label>カテゴリ<select name="category" defaultValue={current?.category}>{categories.map(item => <option key={item}>{item}</option>)}</select></label>
-      <label>タグ（読点またはカンマで区切る。5個まで）<input name="tags" defaultValue={current?.tags.join('、')} maxLength={104} /></label>
-      <label>情報源（公開時に必須）<input name="source" type="url" placeholder="example.com" maxLength={400} defaultValue={current?.source}
+      <label>タイトル<input name="title" required maxLength={limits.title} defaultValue={values?.title} /></label>
+      <label>本文（公開時に必須）<textarea name="body" rows={7} maxLength={limits.body} defaultValue={values?.body} /></label>
+      <label>カテゴリ<select name="category" defaultValue={values?.category}>{categories.map(item => <option key={item}>{item}</option>)}</select></label>
+      <label>タグ（読点またはカンマで区切る。5個まで）<input name="tags" defaultValue={values?.tags.join('、')} maxLength={104} /></label>
+      <label>情報源（公開時に必須）<input name="source" type="url" placeholder="example.com" maxLength={400} defaultValue={values?.source}
         onBlur={event => { event.currentTarget.value = completeHttpsUrl(event.currentTarget.value) }} /></label>
       <div className="detail-actions">
-        <button className="button primary" value="public" disabled={action.busy}>公開する</button>
-        <button className="button secondary" value="draft" disabled={action.busy}>下書き保存</button>
+        <button className="button primary" value="public" disabled={action.busy}>審査に提出する</button>
+        {current?.status !== 'public' && <button className="button secondary" value="draft" disabled={action.busy}>下書き保存</button>}
         <button type="button" className="button control" onClick={() => setEdit(null)}>キャンセル</button>
       </div>
     </form> : <>
@@ -483,6 +499,10 @@ export function PostsPanel() {
             <span>{moderated ? '非公開' : post.status === 'draft' ? '下書き' : '公開中'}</span>
           </div>
           <h2>{post.title}</h2>
+          {post.review && post.review.state !== 'approved' && <p className="fine">
+            {reviewStateLabels[post.review.state] ?? post.review.state}
+            {post.review.state === 'rejected' && post.review.reason && <> · {post.review.reason}</>}
+          </p>}
           <BiteCounts {...post.biteCounts} />
           {post.moderationReason && <p className="fine">{post.moderationReason}
             {!moderated && post.hideAt ? ` · 非公開予定 ${new Date(post.hideAt).toLocaleString('ja-JP')}` : ''}</p>}
@@ -572,27 +592,107 @@ export function ContactPanel({ config }: { config: Config }) {
   </section>
 }
 
-const adminPostStatuses: Record<string, string> = {
+const adminArticleStates: Record<string, string> = {
   draft: '下書き', public: '公開中', hidden: '非公開', deleted: '削除済み',
+  queued: '審査待ち', running: '審査中', approved: '審査合格', rejected: '審査不合格', held: '審査保留', failed: '審査エラー',
+  generation_queued: '生成待ち', generation_running: '生成中', generation_failed: '生成失敗', generation_skipped: '生成見送り', generation_generated: '生成済み',
 }
 
 type AdminData = {
-  posts: { id: string; title: string; body: string; source: string; kind: string; status: string; author_id: string | null; hide_at: number | null }[]
+  posts: { id: string; title: string; body: string; source: string; kind: string; status: string; author_id: string | null; hide_at: number | null; can_publish: number | null; has_review: number;
+    has_article: number; review_state: string | null; review_reason: string | null; review_error: string | null;
+    review_model: string | null; generation_model: string | null; generation_error: string | null;
+    generation_state: string | null; created_at: number; activity_at: number;
+    review_title: string | null; review_body: string | null; review_source: string | null }[]
   reports: { id: string; post_id: string; reason: keyof typeof reportReasons; active: number }[]
   claims: { id: string; post_link: string; email: string; details: string; created_at: number; notified_at: number | null; notification_attempts: number }[]
   inquiries: { id: string; email: string; subject: string; body: string; created_at: number; completed_at: number | null; notified_at: number | null; notification_attempts: number }[]
   settings: { name: string; value: number }[]
+  articleNext: number | null
   next: number | null
+}
+
+type AiData = {
+  config: { daily_count: number; generation_model: string; review_model: string }
+  counts: Record<'attempts' | 'generated' | 'published' | 'rejected' | 'pending' | 'errors', number>
+  usage: { calls: number; neurons: number }
+  models: Record<'generation' | 'review', string[]>
+}
+
+function AiOperations({ onRun }: { onRun: () => Promise<void> }) {
+  const [data, setData] = useState<AiData>()
+  const action = useAction()
+  async function load() { setData(await api<AiData>('admin/ai')) }
+  useEffect(() => { void action.run(load) }, [])
+  function change(payload: unknown, success: string) {
+    void action.run(async () => {
+      await api('admin/ai', 'POST', payload)
+      await load()
+    }, success)
+  }
+  function run(task: 'generation' | 'review') {
+    void action.run(async () => {
+      await api('admin/ai/run', 'POST', { task })
+      await Promise.all([load(), onRun()])
+    }, task === 'generation' ? 'AI生成を1件受け付けました。' : '審査待ちの処理を開始しました。')
+  }
+  return <div className="panel form admin-panel">
+    <h2>AI運用</h2>
+    <Notice text={action.message} />
+    <div className="detail-actions">
+      <button className="button primary" disabled={!data || action.busy} onClick={() => run('generation')}>今すぐ生成</button>
+      <button className="button secondary" disabled={!data || action.busy} onClick={() => run('review')}>審査待ちを処理</button>
+      <button className="button secondary" disabled={action.busy} onClick={() => void action.run(load)}>最新の状況を取得</button>
+    </div>
+    {!data && action.busy && <p className="fine" role="status">AI運用状況を読み込んでいます…</p>}
+    {data && <>
+      <p className="fine">本日（UTC） · 生成試行 {data.counts.attempts} / {data.config.daily_count} · 生成成功 {data.counts.generated} · 公開 {data.counts.published} · 不合格 {data.counts.rejected} · 審査待ち・審査中 {data.counts.pending} · 審査エラー {data.counts.errors}</p>
+      <p className="fine">AI使用量（推定） · {data.usage.calls}回 · {data.usage.neurons} Neurons</p>
+      <form className="form admin-row" key={data.config.daily_count} onSubmit={event => {
+        event.preventDefault()
+        change({ action: 'count', count: Number(new FormData(event.currentTarget).get('count')) }, '生成件数を保存しました。')
+      }}>
+        <label>1日の生成試行件数<input name="count" type="number" min={0} max={24} defaultValue={data.config.daily_count} required /></label>
+        <button className="button secondary" disabled={action.busy}>件数を保存</button>
+      </form>
+      {(['generation', 'review'] as const).map(purpose => {
+        const selected = purpose === 'generation' ? data.config.generation_model : data.config.review_model
+        const options = data.models[purpose]
+        const currentAvailable = options.includes(selected)
+        return <form className="form admin-row" key={purpose + selected + options.join(',')} onSubmit={event => {
+          event.preventDefault()
+          const model = new FormData(event.currentTarget).get('model')
+          if (model) change({ action: 'save_model', purpose, model }, 'モデルを保存しました。')
+        }}>
+          <label>{purpose === 'generation' ? '生成モデル' : '審査モデル'}<select name="model"
+            defaultValue={currentAvailable ? selected : ''} disabled={!options.length || action.busy} required>
+            {!currentAvailable && <option value="" disabled>{options.length ? '利用可能なモデルを選択' : '利用可能なモデルなし'}</option>}
+            {options.map(model => <option key={model}>{model}</option>)}
+          </select></label>
+          {!currentAvailable && <p className="fine">現在の設定 · {selected}（選択対象外）</p>}
+          <div className="detail-actions">
+            <button className="button primary" disabled={!options.length || action.busy}>保存</button>
+          </div>
+        </form>
+      })}
+    </>}
+  </div>
 }
 
 export function AdminPanel() {
   const [data, setData] = useState<AdminData>()
   const [offset, setOffset] = useState(0)
+  const [articleOffset, setArticleOffset] = useState(0)
+  const [postKind, setPostKind] = useState('all')
+  const [postState, setPostState] = useState('all')
+  const [postSort, setPostSort] = useState('updated')
   const [confirmation, setConfirmation] = useState<{ action: string; id: string; text: string } | null>(null)
   const action = useAction()
-  async function load(page = offset) {
-    setData(await api<AdminData>(`admin?offset=${page}`))
+  async function load(page = offset, articlePage = articleOffset, kind = postKind, state = postState, sort = postSort) {
+    const params = new URLSearchParams({ offset: String(page), articleOffset: String(articlePage), kind, state, sort })
+    setData(await api<AdminData>(`admin?${params}`))
     setOffset(page)
+    setArticleOffset(articlePage)
   }
   useEffect(() => { void action.run(() => load()) }, [])
 
@@ -609,12 +709,13 @@ export function AdminPanel() {
     <Notice text={action.message} />
     {!data && action.busy && <p className="fine" role="status">運用情報を読み込んでいます…</p>}
     {data && <>
+      <AiOperations onRun={load} />
       <div className="panel form admin-panel admin-switches">
         <h2>機能の利用設定</h2>
         {[
           ['member_posts', 'ユーザー投稿', 'ユーザーからの雑学投稿を受け付けます。'],
           ['registrations', 'メールでの新規登録', 'メールアドレスを使ったアカウント登録を受け付けます。'],
-          ['ai', 'AI下書き生成', 'AIによる雑学の下書き作成を行います。'],
+          ['ai', 'AI記事の自動生成', '定期生成し、審査に合格した雑学を公開します。'],
         ].map(([id, label, description]) => {
           const active = (data.settings.find(item => item.name === id)?.value ?? Number(id !== 'ai')) === 1
           return <label className="switch-row" key={id}>
@@ -640,30 +741,85 @@ export function AdminPanel() {
           <button className="button secondary" value="restore" disabled={action.busy}>停止解除</button></div>
       </form>
       <div className="panel form admin-panel">
-        <h2>投稿</h2>
-        {!data.posts.length && <p className="fine">投稿はありません。</p>}
+        <h2>コンテンツ管理</h2>
+        <div className="article-filters">
+          <label>種別<select value={postKind} disabled={action.busy} onChange={event => {
+            const kind = event.currentTarget.value
+            setPostKind(kind)
+            void action.run(() => load(offset, 0, kind))
+          }}><option value="all">すべて</option><option value="ai">AI生成</option><option value="member">ユーザー投稿</option><option value="official">公式コンテンツ</option></select></label>
+          <label>状態<select value={postState} disabled={action.busy} onChange={event => {
+            const state = event.currentTarget.value
+            setPostState(state)
+            void action.run(() => load(offset, 0, postKind, state))
+          }}>
+            <option value="all">すべて</option>
+            <optgroup label="公開状態">
+              {['draft', 'public', 'hidden', 'deleted'].map(value =>
+                <option key={value} value={value}>{adminArticleStates[value]}</option>)}
+            </optgroup>
+            <optgroup label="審査状態">
+              {['queued', 'running', 'approved', 'rejected', 'held', 'failed'].map(value =>
+                <option key={value} value={value}>{adminArticleStates[value]}</option>)}
+            </optgroup>
+            <optgroup label="生成状態">
+              {['generation_queued', 'generation_running', 'generation_failed', 'generation_skipped', 'generation_generated'].map(value =>
+                <option key={value} value={value}>{adminArticleStates[value]}</option>)}
+            </optgroup>
+          </select></label>
+          <label>並び順<select value={postSort} disabled={action.busy} onChange={event => {
+            const sort = event.currentTarget.value
+            setPostSort(sort)
+            void action.run(() => load(offset, 0, postKind, postState, sort))
+          }}><option value="updated">更新が新しい順</option><option value="newest">作成が新しい順</option><option value="oldest">作成が古い順</option></select></label>
+        </div>
+        {!data.posts.length && <p className="fine">条件に一致するコンテンツや生成記録はありません。</p>}
         {data.posts.map(post => <details className="admin-row admin-post" key={post.id}>
           <summary>
             <ChevronRight size={16} aria-hidden />
             <span className="admin-post-heading">
-              <strong>{post.title || '取り下げられた投稿'}</strong>
+              <strong>{post.title || (post.has_article ? '取り下げられたコンテンツ' : 'コンテンツ未作成のAI生成記録')}</strong>
               <span className="admin-post-meta">
-                <span className="admin-badge" data-status={post.status}>{adminPostStatuses[post.status] ?? post.status}</span>
+                <span className="admin-badge" data-status={post.status}>{adminArticleStates[post.status] ?? post.status}</span>
                 {post.kind === 'ai' && <span>AI生成</span>}
+                {post.review_state && <span>{adminArticleStates[post.review_state] ?? post.review_state}</span>}
+                <time dateTime={new Date(post.activity_at).toISOString()}>{new Date(post.activity_at).toLocaleString('ja-JP')}</time>
                 {post.hide_at !== null && <span>公開期限 {new Date(post.hide_at).toLocaleString('ja-JP')}</span>}
               </span>
             </span>
           </summary>
-          <p className="article-body">{post.body}</p>{post.source && <Source url={post.source} />}
-          <div className="detail-actions">
+          {!!post.has_article && <div>
+            <p className="article-body">{post.body}</p>{post.source && <Source url={post.source} />}
+          </div>}
+          {post.review_title && (post.review_title !== post.title || post.review_body !== post.body || post.review_source !== post.source) &&
+            <div className="admin-row">
+              <h3>審査に提出された内容</h3>
+              <strong>{post.review_title}</strong>
+              <p className="article-body">{post.review_body}</p>
+              {post.review_source && <Source url={post.review_source} />}
+            </div>}
+          <div className="admin-record fine">
+            {post.generation_model && <span>生成モデル {post.generation_model}</span>}
+            {post.generation_error && <span>生成エラー · {post.generation_error}</span>}
+            {post.review_model && <span>審査モデル {post.review_model}</span>}
+            {post.review_reason && <span>{post.review_reason}</span>}
+            {post.review_error && <span>審査エラー · {post.review_error}</span>}
+          </div>
+          {!!post.has_article && <div className="detail-actions">
             <button className="button secondary" disabled={action.busy || post.status === 'deleted'} onClick={() => change('hide', post.id)}>非公開</button>
-            <button className="button secondary" disabled={action.busy || post.status === 'deleted' || !post.source}
-              onClick={() => change('publish', post.id)}>{post.status === 'draft' ? '公開' : '再公開・通報を解除'}</button>
+            <button className="button secondary" disabled={action.busy || post.status === 'deleted' || (!post.can_publish && !(post.kind === 'ai' && post.status === 'draft' && !post.has_review))}
+              onClick={() => change('publish', post.id)}>{!post.can_publish ? '審査に提出' : post.status === 'draft' ? '公開' : '再公開・通報を解除'}</button>
             <button className="button danger" disabled={action.busy || post.status === 'deleted'} onClick={() => setConfirmation({
               action: 'delete', id: post.id, text: 'この投稿を削除しますか？',
             })}>削除</button>
-          </div>
+          </div>}
         </details>)}
+        {(articleOffset > 0 || data.articleNext !== null) && <div className="detail-actions admin-pagination">
+          {articleOffset > 0 && <button className="button secondary" disabled={action.busy}
+            onClick={() => void action.run(() => load(offset, Math.max(0, articleOffset - 30)))}>前の記事</button>}
+          {data.articleNext !== null && <button className="button secondary" disabled={action.busy}
+            onClick={() => void action.run(() => load(offset, data.articleNext!))}>次の記事</button>}
+        </div>}
       </div>
       <div className="panel form admin-panel">
         <h2>通報</h2>
@@ -733,14 +889,15 @@ export function AdminPanel() {
 
 const policyContent: Record<string, { title: string; sections: [string, string][] }> = {
   terms: { title: '利用規約', sections: [
+    ['雑学の内容', '本サービスにはAIを利用して作成した雑学が含まれます。内容の正確性、完全性、信頼性は保証されません。重要な判断に利用する場合は、ご自身で情報をご確認ください。'],
     ['サービスの利用', 'Zatubakuは、Batako Studioが運営する雑学の閲覧・投稿サービスです。投稿者は、投稿に必要な権利を有するものとし、投稿内容を本サービス内で表示・保存・配信することを運営に許諾します。'],
-    ['投稿の取り扱い', '運営は、本規約や投稿ガイドラインへの違反、または権利侵害のおそれがあると判断した場合、投稿の公開制限や削除などの措置を行うことがあります。内容を確認するため、一時的に公開を制限する場合もあります。'],
-    ['禁止事項', '虚偽と知りながら情報を投稿する行為、他人の権利を侵害する行為、他人の個人情報を本人の同意なく掲載する行為、嫌がらせ、スパムや宣伝を目的とする投稿、不正なアクセスを禁止します。違反に対して投稿の公開制限やアカウント停止を行うことがあります。'],
+    ['投稿の取り扱い', '運営は、本規約や投稿ガイドラインへの違反、または権利侵害のおそれがあると判断した場合、投稿の公開制限や削除などの措置を行うことがあります。投稿内容をAIで自動審査することがあります。審査結果には誤りが生じる場合があり、内容の確認のため一時的に公開を制限することもあります。'],
+    ['禁止事項', '虚偽と知りながら情報を投稿する行為、法令に違反する行為、他人の権利を侵害する行為、他人の個人情報を本人の同意なく掲載する行為、嫌がらせ、スパムや宣伝を目的とする投稿、不正なアクセスを禁止します。違反に対して投稿の公開制限やアカウント停止を行うことがあります。'],
     ['利用の終了', '利用者は、所定の手続きによりアカウントを削除し、サービスの利用を終了できます。取得した情報の取り扱いは、プライバシーポリシーに従います。'],
   ] },
   privacy: { title: 'プライバシーポリシー', sections: [
     ['取得する情報', 'サービスの利用に伴い、メールアドレスなどの登録情報、認証に必要な情報、投稿など利用者が提供する情報、利用履歴、IPアドレスなどのアクセスに関する情報を取得します。'],
-    ['利用目的', '取得した情報は、サービスの提供・維持・改善、必要なお知らせ、お問い合わせや権利侵害の申出への対応、不正利用の防止のために利用します。'],
+    ['利用目的', '取得した情報は、サービスの提供・維持・改善、必要なお知らせ、お問い合わせや権利侵害の申出への対応、不正利用の防止のために利用します。投稿内容の審査には、AIを利用する場合があります。'],
     ['Cookie等の利用', 'サービスの提供や利便性の向上、不正利用の防止のため、Cookie等を利用して利用者の端末に情報を保存・参照することがあります。'],
     ['外部サービスの利用', 'サービスの運営に必要な業務の一部を外部事業者に委託し、その目的に必要な範囲で情報を取り扱うことがあります。また、利用者が外部アカウントによるログインを選択した場合は、本人確認に必要な情報を当該サービスとの間でやり取りします。'],
     ['第三者への提供', '取得した個人情報は、本人の同意がある場合や法令に基づく場合など、法令で認められる場合を除き、第三者に提供しません。'],
@@ -753,7 +910,7 @@ const policyContent: Record<string, { title: string; sections: [string, string][
     ['投稿できない内容', '他人の権利を侵害する内容、本人の同意のない他人の個人情報、誹謗中傷や嫌がらせ、差別を助長する内容、スパムや宣伝を目的とする投稿は禁止します。'],
   ] },
   ai: { title: 'AI生成コンテンツについて', sections: [
-    ['AIの利用範囲', 'Zatubaku公式では、AIを活用して雑学を作成・公開することがあります。AI生成記事にはその旨と情報源を表示します。'],
+    ['AIの利用範囲', 'Zatubaku公式では、AIを活用して雑学を作成・公開することがあります。AIを利用した記事には目印を表示します。'],
     ['内容の正確性', 'AI生成コンテンツには、誤りや不正確な情報が含まれる場合があります。運営は、誤りが判明した場合、内容を確認し、必要に応じて訂正や公開停止などの対応を行います。'],
   ] },
 }

@@ -64,6 +64,7 @@ export function disclosureForPost(
   userId: string,
   postId: string,
   occurredAt: number,
+  draftOnly?: 'draft',
 ) {
   const { ipAddress, userAgent, cfRay } = requestDetails(request)
   const conditions = action === 'post_edited' ? editablePost : deletablePost
@@ -73,6 +74,6 @@ export function disclosureForPost(
     )
     SELECT ?, u.id, u.email, ?, NULL, ?, ?, ?, ?, p.id
     FROM user u JOIN posts p ON p.author_id = u.id
-    WHERE u.id = ? AND p.id = ? AND ${conditions}
+    WHERE u.id = ? AND p.id = ? AND ${conditions}${draftOnly ? " AND p.status = 'draft'" : ''}
   `).bind(crypto.randomUUID(), ipAddress, occurredAt, userAgent, cfRay, action, userId, postId)
 }

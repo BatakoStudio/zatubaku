@@ -101,6 +101,8 @@ export const posts = sqliteTable('posts', {
   fingerprint: text('fingerprint').notNull(),
   hideAt: integer('hide_at'),
   moderationReason: text('moderation_reason'),
+  contentVersion: integer('content_version').notNull().default(0),
+  reviewedVersion: integer('reviewed_version'),
   createdAt: integer('created_at').notNull(),
   updatedAt: integer('updated_at').notNull(),
 }, t => [
@@ -206,3 +208,86 @@ export const aiRuns = sqliteTable('ai_runs', {
 })
 
 export const authSchema = { user, session, account, verification, passkey }
+
+
+export const aiSettings = sqliteTable('ai_settings', {
+  id: integer('id').primaryKey(),
+  dailyCount: integer('daily_count').notNull().default(10),
+  generationModel: text('generation_model').notNull().default('@cf/qwen/qwen3-30b-a3b-fp8'),
+  reviewModel: text('review_model').notNull().default('@cf/ibm-granite/granite-4.0-h-micro'),
+}, t => [check('ai_settings_single_row', sql`${t.id} = 1`), check('ai_daily_count', sql`${t.dailyCount} between 0 and 24`)])
+
+export const aiGenerations = sqliteTable('ai_generations', {
+  id: text('id').primaryKey().notNull(),
+  day: integer('day').notNull(),
+  slot: integer('slot').notNull(),
+  model: text('model').notNull(),
+  reviewModel: text('review_model').notNull(),
+  promptVersion: text('prompt_version').notNull(),
+  state: text('state').notNull().default('queued'),
+  createdAt: integer('created_at').notNull(),
+  dispatchAt: integer('dispatch_at').notNull().default(0),
+  postId: text('post_id'),
+  error: text('error'),
+}, t => [uniqueIndex('ai_generation_slot').on(t.day, t.slot), index('ai_generations_queue').on(t.state, t.dispatchAt)])
+
+export const aiReviews = sqliteTable('ai_reviews', {
+  id: text('id').primaryKey().notNull(),
+  postId: text('post_id').notNull().references(() => posts.id, { onDelete: 'cascade' }),
+  version: integer('version').notNull(),
+  kind: text('kind').notNull(),
+  model: text('model').notNull(),
+  promptVersion: text('prompt_version').notNull(),
+  payload: text('payload').notNull(),
+  state: text('state').notNull().default('queued'),
+  decision: text('decision'),
+  categories: text('categories'),
+  reason: text('reason'),
+  error: text('error'),
+  createdAt: integer('created_at').notNull(),
+  finishedAt: integer('finished_at'),
+  publishedAt: integer('published_at'),
+  dispatchAt: integer('dispatch_at').notNull().default(0),
+}, t => [
+  check('ai_review_kind', sql`${t.kind} in ('member', 'ai', 'report')`),
+  index('ai_reviews_queue').on(t.state, t.kind, t.createdAt),
+  index('ai_reviews_post').on(t.postId, t.kind, t.createdAt),
+  index('ai_reviews_finished').on(t.finishedAt),
+  index('ai_reviews_published').on(t.publishedAt),
+  uniqueIndex('ai_review_active').on(t.postId, sql`(${t.kind} = 'report')`).where(sql`${t.state} in ('queued', 'running')`),
+])
+
+export const aiUsage = sqliteTable('ai_usage', {
+  id: text('id').primaryKey().notNull(),
+  day: integer('day').notNull(),
+  model: text('model').notNull(),
+  kind: text('kind').notNull(),
+  neurons: integer('neurons').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, t => [index('ai_usage_day').on(t.day)])
+
+export const aiReviewTicks = sqliteTable('ai_review_ticks', {
+  slot: integer('slot').primaryKey(),
+})
+
+
+export const aiModelChecks = sqliteTable('ai_model_checks', {
+  model: text('model').notNull(),
+  purpose: text('purpose', { enum: ['generation', 'review'] }).notNull(),
+  version: text('version').notNull(),
+  passedAt: integer('passed_at').notNull(),
+}, t => [
+  primaryKey({ columns: [t.model, t.purpose, t.version] }),
+  check('ai_model_check_purpose', sql`${t.purpose} in ('generation', 'review')`),
+])
+
+
+export const aiModelCheckSchedule = sqliteTable('ai_model_check_schedule', {
+  model: text('model').notNull(),
+  purpose: text('purpose', { enum: ['generation', 'review'] }).notNull(),
+  version: text('version').notNull(),
+  nextCheckAt: integer('next_check_at').notNull(),
+}, t => [
+  primaryKey({ columns: [t.model, t.purpose, t.version] }),
+  check('ai_model_check_schedule_purpose', sql`${t.purpose} in ('generation', 'review')`),
+])

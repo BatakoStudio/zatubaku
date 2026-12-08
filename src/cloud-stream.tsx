@@ -1,6 +1,6 @@
 import { useEffect, useReducer, type CSSProperties } from 'react'
 import type { Card } from './content'
-import { Category, CloudShape } from './ui'
+import { AiBadge, Category, CloudShape } from './ui'
 
 const trajectories = [
   { from: [-.24, .07], to: [1.24, .125] },
@@ -125,11 +125,11 @@ export function CloudStream({ cards, nextPage, onPick }: {
         if (event.target === event.currentTarget) dispatch({ type: 'depart', cards, lane, sequence: flight.sequence })
       }}>
       <button className={`trivia-cloud cloud-color-${lane % 3}`}
-        aria-label={`${flight.card.category}、${flight.card.title}を覗く`}
+        aria-label={`${flight.card.category}${flight.card.kind === 'ai' ? '、AI生成' : ''}、${flight.card.title}を覗く`}
         onClick={() => onPick(flight.card.id)}>
         <CloudShape variant={flight.variant} />
         <span className="cloud-copy">
-          <Category name={flight.card.category} />
+          <span className="cloud-category"><Category name={flight.card.category} />{flight.card.kind === 'ai' && <AiBadge />}</span>
           <span className="cloud-title">{flight.card.title}</span>
         </span>
       </button>
