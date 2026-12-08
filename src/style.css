@@ -478,6 +478,14 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 .switch-row:has(input:focus-visible) { outline: 3px solid var(--accent); outline-offset: 3px; }
 .switch-row:has(input:disabled) { cursor: wait; }
 .switch-row:has(input:disabled) .switch-track { opacity: .55; }
+.admin-section-nav { display: flex; flex-wrap: wrap; gap: 8px; }
+.admin-section-nav .button { min-height: 44px; }
+.admin-section-count {
+  display: inline-flex; align-items: center; justify-content: center; min-inline-size: 22px;
+  padding: 1px 6px; border-radius: 999px; font-size: .72rem; font-variant-numeric: tabular-nums;
+  color: var(--lilac-ink); background: var(--lilac);
+}
+.admin-section-nav .primary .admin-section-count { color: var(--accent); background: var(--surface); }
 .admin-panel .button, .admin-pagination .button { min-height: 44px; }
 .admin-panel .button.danger { color: #f4b7be; background: transparent; border-color: #855360; }
 .admin-panel .button.danger:hover { background: #442836; }
@@ -593,8 +601,23 @@ h2 { font-size: 1.14rem; font-weight: 800; }
   margin: 10px 0 0; padding: 18px; border: 1px dashed var(--frame); border-radius: 12px;
   color: var(--muted); text-align: center; font-size: .86rem;
 }
-.admin-account .detail-actions, .admin-post .detail-actions, .admin-page .admin-pagination { margin-top: 0; }
-.admin-page .admin-pagination { justify-content: center; }
+.admin-account .detail-actions, .admin-post .detail-actions { margin-top: 0; }
+.admin-page { scroll-margin-block-start: 16px; }
+.admin-page:has(.admin-pagination) { padding-block-end: 72px; }
+.admin-pagination {
+  position: fixed; z-index: 4;
+  inset-inline-end: max(16px, calc(env(safe-area-inset-right) + 8px));
+  inset-block-end: max(16px, calc(env(safe-area-inset-bottom) + 8px));
+  display: flex; gap: 6px; padding: 5px; border: 1px solid var(--frame);
+  border-radius: 16px; background: var(--surface); box-shadow: 0 4px 16px #0004;
+}
+.admin-pagination .button { width: 44px; padding: 0; }
+.admin-pagination-page {
+  display: grid; place-items: center; min-inline-size: 68px; padding-inline: 6px;
+  color: var(--ink); font-size: .82rem; font-weight: 750;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.admin-pagination .button:disabled { opacity: .45; }
 @media (max-width: 560px) {
   .admin-case > summary { grid-template-columns: 18px minmax(0, 1fr); }
   .admin-case > summary > time { grid-column: 2; padding-top: 0; }
@@ -604,7 +627,7 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 }
 @media (min-width: 701px) {
   .admin-page { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .admin-page > :not(.admin-switches, .admin-account, dialog) { grid-column: 1 / -1; }
+  .admin-page > :not(.admin-switches, dialog) { grid-column: 1 / -1; }
 }
 .form label.switch-row { display: flex; align-items: center; gap: 9px; }
 .switch-row input { accent-color: var(--accent); width: 18px; height: 18px; }

@@ -4,6 +4,7 @@ import { secureHeaders } from 'hono/secure-headers'
 import { and, asc, desc, eq, gt, gte, getTableColumns, inArray, isNull, lt, ne, notExists, or, sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { z } from 'zod'
+import { adminSections } from '../src/admin-sections'
 import { categories, limits, reportReasons } from '../src/content'
 import { cardFields, publicFields, visible } from './access'
 import { authEnabled, createAuth, enabled, getOrigin, googleEnabled, type Bindings } from './auth'
@@ -709,6 +710,7 @@ app.post('/api/admin/ai/run', async c => {
 
 app.get('/api/admin', async c => {
   await requireAdmin(c)
+  const section = parse(z.enum(adminSections).optional(), c.req.query('section'))
   const offset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('offset') || '0')
   const kind = parse(z.enum(['all', 'ai', 'member', 'official']), c.req.query('kind') || 'all')
   const state = parse(z.enum(['all', 'publication_all', 'review_all', 'generation_all',
@@ -720,11 +722,14 @@ app.get('/api/admin', async c => {
   const reportPostState = parse(z.enum(['all', 'public', 'hidden', 'report_hidden', 'report_scheduled', 'deleted', 'missing']),
     c.req.query('reportState') || 'all')
   const sort = parse(z.enum(['updated', 'newest', 'oldest']), c.req.query('sort') || 'updated')
-  const articleOffset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('articleOffset') || '0')
+  const articleOffset = parse(z.coerce.number().int().min(0).max(100_000), section === 'content' ? offset : c.req.query('articleOffset') || '0')
+  const submissionHandling = z.enum(['all', 'open', 'completed'])
+  const claimHandling = parse(submissionHandling, c.req.query('claimHandling') || 'all')
+  const inquiryHandling = parse(submissionHandling, c.req.query('inquiryHandling') || 'all')
   const order = { updated: 'activity_at DESC', newest: 'created_at DESC', oldest: 'created_at ASC' }[sort]
   const now = Date.now()
-  const results = await c.env.DB.batch([
-    c.env.DB.prepare(`
+  const queries = {
+    posts: c.env.DB.prepare(`
       WITH articles AS (
         SELECT p.id, p.title, p.body, p.source, p.kind, p.author_id, p.hide_at,
           CASE
@@ -767,7 +772,7 @@ app.get('/api/admin', async c => {
         OR (?3 = 'generation_all' AND generation_state IN ('queued', 'running', 'failed', 'skipped', 'generated'))
       ORDER BY ${order}, id LIMIT 31 OFFSET ?4
     `).bind(now, kind, state, articleOffset),
-    c.env.DB.prepare(`
+    reports: c.env.DB.prepare(`
       SELECT r.id, r.post_id, r.reason, r.active, r.resolution, r.resolved_at,
         r.created_at, r.notified_at, r.notification_attempts,
         p.title AS post_title, p.body AS post_body, p.kind AS post_kind,
@@ -799,20 +804,43 @@ app.get('/api/admin', async c => {
           OR (?4 = 'deleted' AND p.status = 'deleted'))
       ORDER BY r.created_at DESC, r.id LIMIT 31 OFFSET ?
     `).bind(now, offset, reportHandling, reportPostState, offset),
-    c.env.DB.prepare('SELECT id, post_link, email, details, created_at, notified_at, notification_attempts FROM rights_claims ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
-    c.env.DB.prepare('SELECT name, value FROM settings'),
-    c.env.DB.prepare('SELECT id, email, subject, body, created_at, completed_at, notified_at, notification_attempts FROM inquiries ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
-  ])
-  const [allPosts, allReports, claims, settings, inquiries] = results.map(result => result.results)
-  return c.json({ posts: allPosts.slice(0, 30), reports: allReports.slice(0, 30), claims: claims.slice(0, 30), settings, inquiries: inquiries.slice(0, 30),
+    claims: c.env.DB.prepare(`
+      SELECT id, post_link, email, details, created_at, completed_at, notified_at, notification_attempts FROM rights_claims
+      WHERE ?1 = 'all' OR (?1 = 'open' AND completed_at IS NULL) OR (?1 = 'completed' AND completed_at IS NOT NULL)
+      ORDER BY created_at DESC, id LIMIT 31 OFFSET ?2
+    `).bind(claimHandling, offset),
+    settings: c.env.DB.prepare('SELECT name, value FROM settings'),
+    inquiries: c.env.DB.prepare(`
+      SELECT id, email, subject, body, created_at, completed_at, notified_at, notification_attempts FROM inquiries
+      WHERE ?1 = 'all' OR (?1 = 'open' AND completed_at IS NULL) OR (?1 = 'completed' AND completed_at IS NOT NULL)
+      ORDER BY created_at DESC, id LIMIT 31 OFFSET ?2
+    `).bind(inquiryHandling, offset),
+    authors: c.env.DB.prepare('SELECT author_id FROM posts WHERE author_id IS NOT NULL GROUP BY author_id ORDER BY max(created_at) DESC, author_id LIMIT 30'),
+    pendingCounts: c.env.DB.prepare(`
+      SELECT (SELECT count(*) FROM reports WHERE active = 1) AS reports,
+        (SELECT count(*) FROM rights_claims WHERE completed_at IS NULL) AS claims,
+        (SELECT count(*) FROM inquiries WHERE completed_at IS NULL) AS inquiries
+    `),
+  }
+  const selected = {
+    content: 'posts', reports: 'reports', claims: 'claims',
+    inquiries: 'inquiries', accounts: 'authors', settings: 'settings',
+  } as const
+  const keys: (keyof typeof queries)[] = section ? [selected[section]] : ['posts', 'reports', 'claims', 'settings', 'inquiries']
+  if (section) keys.push('pendingCounts')
+  const results = await c.env.DB.batch(keys.map(key => queries[key]))
+  const rows = (key: keyof typeof queries) => results[keys.indexOf(key)]?.results ?? []
+  const allPosts = rows('posts'), allReports = rows('reports'), claims = rows('claims'), inquiries = rows('inquiries')
+  return c.json({ posts: allPosts.slice(0, 30), reports: allReports.slice(0, 30), claims: claims.slice(0, 30), settings: rows('settings'), inquiries: inquiries.slice(0, 30), authors: rows('authors'),
+    pendingCounts: rows('pendingCounts')[0],
     articleNext: allPosts.length > 30 ? articleOffset + 30 : null,
-    next: Math.max(allReports.length, claims.length, inquiries.length) > 30 ? offset + 30 : null })
+    next: Math.max(section === 'content' ? allPosts.length : 0, allReports.length, claims.length, inquiries.length) > 30 ? offset + 30 : null })
 })
 
 app.post('/api/admin', async c => {
   const admin = await requireAdmin(c)
   const data = await input(c, z.discriminatedUnion('action', [
-    z.object({ action: z.enum(['hide', 'hide_report', 'reopen_report', 'republish_report', 'publish', 'delete', 'dismiss', 'close_claim', 'complete_inquiry', 'reopen_inquiry', 'delete_inquiry']), id: idSchema }),
+    z.object({ action: z.enum(['hide', 'hide_report', 'reopen_report', 'republish_report', 'publish', 'delete', 'dismiss', 'close_claim', 'reopen_claim', 'complete_inquiry', 'reopen_inquiry', 'delete_inquiry']), id: idSchema }),
     z.object({ action: z.enum(['suspend', 'restore']), id: z.string().min(1).max(128) }),
     z.object({ action: z.literal('switch'), id: z.enum(['member_posts', 'registrations', 'ai']), value: z.boolean() }),
   ]))
@@ -948,8 +976,18 @@ app.post('/api/admin', async c => {
       return c.json({ ok: true })
     }
     case 'close_claim':
-      changes = [prepare('DELETE FROM rights_claims WHERE id = ?', data.id)]
-      break
+    case 'reopen_claim': {
+      const completing = data.action === 'close_claim'
+      const condition = completing ? 'completed_at IS NULL' : 'completed_at IS NOT NULL'
+      const [, updated] = await c.env.DB.batch([
+        prepare(`INSERT INTO audit SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM rights_claims WHERE id = ? AND ${condition})`,
+          crypto.randomUUID(), admin.id, data.action, data.id, now, data.id),
+        prepare(`UPDATE rights_claims SET completed_at = ? WHERE id = ? AND ${condition}`,
+          completing ? now : null, data.id),
+      ])
+      if (!updated.meta.changes) throw new HTTPException(404, { message: '対象が見つからないか、操作できません。' })
+      return c.json({ ok: true })
+    }
     case 'suspend':
     case 'restore': {
       const verifiedEmail = await c.env.DB.prepare('SELECT email FROM user WHERE id = ? AND email_verified = 1')

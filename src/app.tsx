@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Cloud, Ghost, History, NotebookPen, Plus, Settings } from 'lucide-react'
 import { api, getGuestId, readGuestIds, saveGuestIds, type Config, type FeedResponse, type Viewer } from './client'
+import { getAdminSection } from './admin-sections'
 import type { Card, Post } from './content'
 import { CloudStream } from './cloud-stream'
 import { BakuProfile, BellyContours, Landscape, StarField } from './ui'
@@ -155,6 +156,7 @@ export function App() {
   }
 
   const articleId = route.startsWith('post/') ? route.slice(5) : undefined
+  const adminSection = getAdminSection(route)
   const atSky = route === 'sky'
   const inBelly = route === 'history'
   const countLabel = !me && guest.length > 0 ? guest.length : null
@@ -177,7 +179,7 @@ export function App() {
           {me && <a className={route === 'mine' ? 'nav-active' : ''} href="#mine" aria-current={route === 'mine' ? 'page' : undefined}>
             <NotebookPen size={18} />振る舞った雑学
           </a>}
-          {me?.admin && <a className={route === 'admin' ? 'nav-active' : ''} href="#admin" aria-current={route === 'admin' ? 'page' : undefined}>
+          {me?.admin && <a className={adminSection ? 'nav-active' : ''} href="#admin" aria-current={adminSection ? 'page' : undefined}>
             <Settings size={18} />運用管理
           </a>}
         </nav>
@@ -219,11 +221,14 @@ export function App() {
           {route === 'recover' && (me ? <AccountPanel me={me} config={config} refreshMe={refreshMe} />
             : <RegistrationPanel config={config} refreshMe={refreshMe} recovery />)}
           {route === 'mine' && (me ? <PostsPanel /> : <LoginLink />)}
-          {route === 'admin' && (me?.admin ? <AdminPanel /> : <LoginLink />)}
+          {adminSection && (me === undefined ? <p role="status">ログイン状態を確認しています…</p>
+            : me?.admin ? <AdminPanel section={adminSection} />
+              : me ? <section><h1>管理者権限が必要です</h1><a className="button primary" href="#sky">雑学の空に戻る</a></section>
+                : <LoginLink />)}
           {route === 'rights' && <RightsPanel config={config} />}
           {route === 'contact' && <ContactPanel config={config} />}
           {['terms', 'privacy', 'guidelines', 'ai'].includes(route) && <Policies page={route} />}
-          {articleId === undefined && !['history', 'account', 'register', 'recover', 'mine', 'admin', 'rights', 'contact', 'terms', 'privacy', 'guidelines', 'ai'].includes(route) &&
+          {articleId === undefined && !adminSection && !['history', 'account', 'register', 'recover', 'mine', 'rights', 'contact', 'terms', 'privacy', 'guidelines', 'ai'].includes(route) &&
             <section><h1>ページが見つかりません</h1><a className="button primary" href="#sky">雑学の空に戻る</a></section>}
         </div>
         {inBelly && <a href="#sky" className="belly-exterior" aria-label="お腹の外に出て雑学の空へ">

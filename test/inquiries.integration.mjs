@@ -163,8 +163,26 @@ test('inquiry intake, management, limits and notification retries', async t => {
   assert.equal(sent.length, lastNoticeCount)
   const claims = (await (await call('admin', 'GET', undefined, staff)).json()).claims
   assert.ok(claims.every(item => item.notified_at !== null))
-  assert.equal((await call('admin', 'POST', { action: 'close_claim', id: claim.id }, staff)).status, 200)
-  assert.equal(await DB.prepare('SELECT id FROM rights_claims WHERE id = ?').bind(claim.id).first(), null)
+  // An unsent claim can be completed without losing its contents or retrying its notification.
+  mailFails = true
+  const pendingRights = rightsRequest()
+  assert.equal((await call('rights', 'POST', pendingRights)).status, 201)
+  const pendingClaim = await DB.prepare('SELECT * FROM rights_claims WHERE post_link = ?').bind(pendingRights.postLink).first()
+  assert.equal(pendingClaim.completed_at, null)
+  assert.equal(pendingClaim.notified_at, null)
+  assert.equal((await call('admin', 'POST', { action: 'close_claim', id: pendingClaim.id }, member)).status, 403)
+  assert.equal((await call('admin', 'POST', { action: 'close_claim', id: pendingClaim.id }, staff)).status, 200)
+  assert.equal((await call('admin', 'POST', { action: 'close_claim', id: pendingClaim.id }, staff)).status, 404)
+  const completedClaim = await DB.prepare('SELECT * FROM rights_claims WHERE id = ?').bind(pendingClaim.id).first()
+  assert.ok(completedClaim.completed_at)
+  assert.deepEqual({ ...completedClaim, completed_at: null }, pendingClaim)
+  await DB.prepare('UPDATE rights_claims SET notification_claimed_at = ? WHERE id = ?')
+    .bind(Date.now() - 1_000_000, pendingClaim.id).run()
+  mailFails = false
+  const noticeCountAfterCompletion = sent.length
+  await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: new Date() })
+  assert.equal(sent.length, noticeCountAfterCompletion)
+  assert.equal(await DB.prepare('SELECT notified_at FROM rights_claims WHERE id = ?').bind(pendingClaim.id).first('notified_at'), null)
 
   const reportPostId = crypto.randomUUID()
   await DB.prepare(`

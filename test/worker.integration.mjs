@@ -1084,6 +1084,79 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   })
   const retained = await DB.prepare('SELECT COUNT(*) AS n FROM disclosure_records WHERE user_id = ?')
     .bind('writer-fixture').first('n')
+  await t.test('admin pages isolate lists, pagination, and access', async () => {
+    const seed = await readFile(new URL('../db/seeds/development_submissions.sql', import.meta.url), 'utf8')
+    await DB.batch(seed.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => DB.prepare(sql)))
+    const expectedCounts = await DB.prepare(`
+      SELECT (SELECT count(*) FROM reports WHERE active = 1) AS reports,
+        (SELECT count(*) FROM rights_claims WHERE completed_at IS NULL) AS claims,
+        (SELECT count(*) FROM inquiries WHERE completed_at IS NULL) AS inquiries
+    `).first()
+    const lists = { content: 'posts', reports: 'reports', claims: 'claims', inquiries: 'inquiries',
+      accounts: 'authors', settings: 'settings' }
+    for (const [section, key] of Object.entries(lists)) {
+      const path = `admin?section=${section}`
+      assert.equal((await call(path)).status, 401, section)
+      assert.equal((await call(path, { cookie: reader })).status, 403, section)
+      const response = await call(path, { cookie: staff })
+      assert.equal(response.status, 200, section)
+      const page = await response.json()
+      assert.deepEqual(page.pendingCounts, expectedCounts, section)
+      for (const other of Object.values(lists)) {
+        if (other !== key) assert.deepEqual(page[other], [], `${section} does not load ${other}`)
+      }
+      if (['authors', 'settings'].includes(key)) {
+        assert.ok(page[key].length > 0, section)
+        assert.equal(page.next, null)
+        continue
+      }
+      assert.equal(page[key].length, 30, section)
+      assert.equal(page.next, 30, section)
+      const second = await (await call(`${path}&offset=30`, { cookie: staff })).json()
+      assert.equal(second[key].length, 30, section)
+      assert.equal(second.next, 60, section)
+      assert.deepEqual(second.pendingCounts, expectedCounts, section)
+      assert.equal(new Set([...page[key], ...second[key]].map(row => row.id)).size, 60, section)
+    }
+    const pending = await (await call('admin?section=reports&reportHandling=needs_review', { cookie: staff })).json()
+    assert.ok(pending.reports.length && pending.reports.every(row => row.active === 1))
+    const claim = (await (await call('admin?section=claims', { cookie: staff })).json()).claims[0]
+    const inquiry = await DB.prepare('SELECT id FROM inquiries WHERE completed_at IS NULL LIMIT 1').first('id')
+    for (const [action, id] of [['dismiss', pending.reports[0].id], ['close_claim', claim.id], ['complete_inquiry', inquiry]]) {
+      assert.equal((await call('admin', { method: 'POST', cookie: staff, body: { action, id } })).status, 200, action)
+    }
+    const after = await (await call('admin?section=accounts', { cookie: staff })).json()
+    assert.deepEqual(after.pendingCounts, {
+      reports: expectedCounts.reports - 1, claims: expectedCounts.claims - 1, inquiries: expectedCounts.inquiries - 1,
+    })
+    const completed = await (await call('admin?section=inquiries&inquiryHandling=completed', { cookie: staff })).json()
+    assert.ok(completed.inquiries.some(row => row.id === inquiry))
+    assert.ok(completed.inquiries.every(row => row.completed_at !== null))
+    assert.equal(completed.pendingCounts.inquiries, after.pendingCounts.inquiries)
+    const open = await (await call('admin?section=inquiries&inquiryHandling=open', { cookie: staff })).json()
+    assert.ok(open.inquiries.length && open.inquiries.every(row => row.completed_at === null && row.id !== inquiry))
+    assert.equal(open.pendingCounts.inquiries, after.pendingCounts.inquiries)
+    const remainingClaims = await (await call('admin?section=claims&claimHandling=open', { cookie: staff })).json()
+    assert.ok(remainingClaims.claims.length && remainingClaims.claims.every(row => row.completed_at === null && row.id !== claim.id))
+    assert.equal(remainingClaims.next, 30)
+    assert.equal(remainingClaims.pendingCounts.claims, after.pendingCounts.claims)
+    const completedClaims = await (await call('admin?section=claims&claimHandling=completed', { cookie: staff })).json()
+    assert.equal(completedClaims.next, null)
+    assert.equal(completedClaims.claims.length, 1)
+    assert.ok(completedClaims.claims[0].completed_at)
+    assert.deepEqual({ ...completedClaims.claims[0], completed_at: null }, claim)
+    assert.equal(completedClaims.pendingCounts.claims, after.pendingCounts.claims)
+    const allClaims = await (await call('admin?section=claims&claimHandling=all', { cookie: staff })).json()
+    assert.ok(allClaims.claims.some(row => row.id === claim.id))
+    assert.equal((await call('admin?section=claims&claimHandling=invalid', { cookie: staff })).status, 400)
+    const reopen = { method: 'POST', cookie: staff, body: { action: 'reopen_claim', id: claim.id } }
+    assert.equal((await call('admin', reopen)).status, 200)
+    const reopened = await (await call('admin?section=claims&claimHandling=open', { cookie: staff })).json()
+    assert.deepEqual(reopened.claims[0], claim)
+    assert.equal(reopened.pendingCounts.claims, expectedCounts.claims)
+    assert.equal((await call('admin', reopen)).status, 404)
+    assert.equal((await call('admin?section=invalid', { cookie: staff })).status, 400)
+  })
   await DB.prepare('DELETE FROM session WHERE user_id = ?').bind('writer-fixture').run()
   assert.equal(await DB.prepare('SELECT COUNT(*) AS n FROM disclosure_records WHERE user_id = ?')
     .bind('writer-fixture').first('n'), retained)

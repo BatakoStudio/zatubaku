@@ -49,9 +49,9 @@ export async function acceptInquiry(env: Bindings, data: {
 type SubmissionKind = 'inquiry' | 'rights_claim' | 'report'
 
 function notificationSource(kind: SubmissionKind) {
-  if (kind === 'inquiry') return { table: 'inquiries', label: 'お問い合わせ', pending: 'completed_at IS NULL' }
-  if (kind === 'report') return { table: 'reports', label: '通報', pending: 'active = 1' }
-  return { table: 'rights_claims', label: '権利侵害の申出', pending: '1 = 1' }
+  if (kind === 'inquiry') return { table: 'inquiries', section: 'inquiries', label: 'お問い合わせ', pending: 'completed_at IS NULL' }
+  if (kind === 'report') return { table: 'reports', section: 'reports', label: '通報', pending: 'active = 1' }
+  return { table: 'rights_claims', section: 'claims', label: '権利侵害の申出', pending: 'completed_at IS NULL' }
 }
 
 export async function notifySubmission(env: Bindings, id: string, kind: SubmissionKind) {
@@ -69,7 +69,7 @@ export async function notifySubmission(env: Bindings, id: string, kind: Submissi
     // Keep personal information in the authenticated management screen.
     await sendMail(env, {
       to: notificationRecipients(env), subject: `Zatubakuに${source.label}が届きました`,
-      text: `${source.label}を受け付けました。\n受付番号: ${submission.id}\n受付日時: ${new Date(submission.created_at).toISOString()}\n管理画面で内容を確認してください。\n${getOrigin(env).origin}/#admin`,
+      text: `${source.label}を受け付けました。\n受付番号: ${submission.id}\n受付日時: ${new Date(submission.created_at).toISOString()}\n管理画面で内容を確認してください。\n${getOrigin(env).origin}/#admin/${source.section}`,
     }, `${kind}/${id}`)
     await env.DB.prepare(`UPDATE ${source.table} SET notified_at = ? WHERE id = ?`).bind(Date.now(), id).run()
   } catch {

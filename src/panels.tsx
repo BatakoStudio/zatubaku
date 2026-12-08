@@ -1,5 +1,7 @@
+import { adminSections, adminSectionLabels, submissionNotificationMaxAttempts,
+  submissionNotificationWindowMs, type AdminSection } from './admin-sections'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowLeft, ArrowUpRight, ChevronRight, Clock, Cloud, ExternalLink, Fingerprint, Flag, Ghost, History, Mail, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
+import { ArrowLeft, ArrowUpRight, ChevronLeft, ChevronRight, Clock, Cloud, ExternalLink, Fingerprint, Flag, Ghost, History, Mail, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
 import { api, ApiError, auth, type Config, type ModerationMatch, type Viewer } from './client'
 import { categories, limits, reportReasons, type Card, type OwnPost, type Post } from './content'
 import { AiBadge, BakuProfile, BiteIcon, Category, CloudShape, Modal, ReleasedCloud, Turnstile } from './ui'
@@ -862,10 +864,11 @@ type AdminData = {
     post_tags: string | null; post_source: string | null; post_hide_at: number | null
     post_can_publish: number | null; active_report_count: number | null
   }[]
-  claims: { id: string; post_link: string; email: string; details: string; created_at: number; notified_at: number | null; notification_attempts: number }[]
+  claims: { id: string; post_link: string; email: string; details: string; created_at: number; completed_at: number | null; notified_at: number | null; notification_attempts: number }[]
   inquiries: { id: string; email: string; subject: string; body: string; created_at: number; completed_at: number | null; notified_at: number | null; notification_attempts: number }[]
   settings: { name: string; value: number }[]
-  articleNext: number | null
+  authors: { author_id: string }[]
+  pendingCounts?: Partial<Record<AdminSection, number>>
   next: number | null
 }
 
@@ -1008,40 +1011,76 @@ function AiOperations({ onRun }: { onRun: () => Promise<void> }) {
   </div>
 }
 
+const adminPageSize = 30
+
 type AdminConfirmation = { action: string; id: string; text: string; confirmLabel?: string }
 
-export function AdminPanel() {
+export function AdminPanel({ section }: { section: AdminSection }) {
   const [data, setData] = useState<AdminData>()
   const [offset, setOffset] = useState(0)
-  const [articleOffset, setArticleOffset] = useState(0)
+  const pageStart = useRef<HTMLElement>(null)
   const [postKind, setPostKind] = useState('all')
   const [postState, setPostState] = useState('all')
   const [postSort, setPostSort] = useState('updated')
-  const [reportHandling, setReportHandling] = useState('all')
+  const [reportHandling, setReportHandling] = useState('needs_review')
   const [reportPostState, setReportPostState] = useState('all')
+  const [submissionHandling, setSubmissionHandling] = useState('open')
   const [reportDecision, setReportDecision] = useState<{
     id: string; decision: 'accept' | 'reject' | null; alreadyHidden: boolean; unavailable: boolean
   } | null>(null)
   const [confirmation, setConfirmation] = useState<AdminConfirmation | null>(null)
   const action = useAction()
-  async function load(page = offset, articlePage = articleOffset, kind = postKind, state = postState, sort = postSort,
-    handling = reportHandling, reportState = reportPostState) {
-    const params = new URLSearchParams({
-      offset: String(page), articleOffset: String(articlePage), kind, state, sort,
-      reportHandling: handling, reportState,
-    })
-    setData(await api<AdminData>(`admin?${params}`))
+  async function load(page = offset, filters?: Partial<{
+    kind: string; state: string; sort: string; reportHandling: string; reportState: string
+    submissionHandling: string
+  }>, retreatIfEmpty = false): Promise<void> {
+    const params = new URLSearchParams({ section, offset: String(page) })
+    if (section === 'content') {
+      params.set('kind', filters?.kind ?? postKind)
+      params.set('state', filters?.state ?? postState)
+      params.set('sort', filters?.sort ?? postSort)
+    }
+    if (section === 'reports') {
+      params.set('reportHandling', filters?.reportHandling ?? reportHandling)
+      params.set('reportState', filters?.reportState ?? reportPostState)
+    }
+    if (section === 'claims' || section === 'inquiries') {
+      params.set(section === 'claims' ? 'claimHandling' : 'inquiryHandling', filters?.submissionHandling ?? submissionHandling)
+    }
+    const result = await api<AdminData>(`admin?${params}`)
+    const rows = { content: result.posts, reports: result.reports, claims: result.claims,
+      inquiries: result.inquiries, accounts: result.authors, settings: result.settings }
+    if (retreatIfEmpty && page > 0 && !rows[section].length) return load(Math.max(0, page - adminPageSize), filters)
+    setData(result)
     setOffset(page)
-    setArticleOffset(articlePage)
   }
   useEffect(() => { void action.run(() => load()) }, [])
+
+  const submissionFilter = <div className="article-filters">
+    <label>対応状況<select value={submissionHandling} disabled={action.busy} onChange={event => {
+      const handling = event.currentTarget.value
+      setSubmissionHandling(handling)
+      void action.run(() => load(0, { submissionHandling: handling }))
+    }}>
+      <option value="open">未対応</option>
+      <option value="completed">対応済み</option>
+      <option value="all">すべて</option>
+    </select></label>
+  </div>
+
+  function turnPage(page: number) {
+    void action.run(async () => {
+      await load(page)
+      pageStart.current?.scrollIntoView({ block: 'start', behavior: 'instant' })
+    })
+  }
 
   function change(operation: string, id: string, value?: boolean) {
     void action.run(async () => {
       await api('admin', 'POST', { action: operation, id, value })
       setConfirmation(null)
       setReportDecision(null)
-      await load()
+      await load(offset, undefined, true)
     }, '変更を保存しました。')
   }
 
@@ -1050,29 +1089,43 @@ export function AdminPanel() {
     setConfirmation(value)
   }
 
-  return <section className="admin-page">
+  return <section ref={pageStart} className="admin-page">
     <PageHeading icon={<Settings size={24} />} title="運用管理" />
+    <nav className="admin-section-nav" aria-label="運用管理メニュー">
+      {adminSections.map(item => {
+        const label = adminSectionLabels[item]
+        const count = data?.pendingCounts?.[item] ?? 0
+        return <a key={item} className={`button ${item === section ? 'primary' : 'secondary'}`}
+          href={`#admin/${item}`} aria-current={item === section ? 'page' : undefined}
+          aria-label={count > 0 ? `${label}、未対応 ${count}件` : undefined}>
+          {label}
+          {count > 0 && <span className="admin-section-count" aria-hidden="true">{count}</span>}
+        </a>
+      })}
+    </nav>
     <Notice text={action.message} />
     {!data && action.busy && <p className="fine" role="status">運用情報を読み込んでいます…</p>}
     {data && <>
-      <AiOperations onRun={load} />
-      <div className="panel form admin-panel admin-switches">
-        <h2>機能の利用設定</h2>
-        {[
-          ['member_posts', 'ユーザー投稿', 'ユーザーからの雑学投稿を受け付けます。'],
-          ['registrations', 'メールでの新規登録', 'メールアドレスを使ったアカウント登録を受け付けます。'],
-          ['ai', 'AI記事の自動生成', '定期生成し、審査に合格した雑学を公開します。'],
-        ].map(([id, label, description]) => {
-          const active = (data.settings.find(item => item.name === id)?.value ?? Number(id !== 'ai')) === 1
-          return <label className="switch-row" key={id}>
-            <input type="checkbox" checked={active} disabled={action.busy}
-              onChange={() => change('switch', id, !active)} />
-            <span className="switch-copy"><strong>{label}</strong><small>{description}</small></span>
-            <span className="switch-track" aria-hidden="true" />
-          </label>
-        })}
-      </div>
-      <form className="panel form admin-panel admin-account" onSubmit={event => {
+      {section === 'settings' && <>
+        <AiOperations onRun={load} />
+        <div className="panel form admin-panel admin-switches">
+          <h2>機能の利用設定</h2>
+          {[
+            ['member_posts', 'ユーザー投稿', 'ユーザーからの雑学投稿を受け付けます。'],
+            ['registrations', 'メールでの新規登録', 'メールアドレスを使ったアカウント登録を受け付けます。'],
+            ['ai', 'AI記事の自動生成', '定期生成し、審査に合格した雑学を公開します。'],
+          ].map(([id, label, description]) => {
+            const active = (data.settings.find(item => item.name === id)?.value ?? Number(id !== 'ai')) === 1
+            return <label className="switch-row" key={id}>
+              <input type="checkbox" checked={active} disabled={action.busy}
+                onChange={() => change('switch', id, !active)} />
+              <span className="switch-copy"><strong>{label}</strong><small>{description}</small></span>
+              <span className="switch-track" aria-hidden="true" />
+            </label>
+          })}
+        </div>
+      </>}
+      {section === 'accounts' && <form className="panel form admin-panel admin-account" onSubmit={event => {
         event.preventDefault()
         const values = new FormData(event.currentTarget)
         const operation = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null
@@ -1081,23 +1134,23 @@ export function AdminPanel() {
       }}>
         <h2>アカウント停止</h2>
         <label>ユーザーID<input name="id" required list="author-ids" />
-          <datalist id="author-ids">{[...new Set(data.posts.flatMap(post => post.author_id ?? []))].map(id => <option key={id}>{id}</option>)}</datalist>
+          <datalist id="author-ids">{data.authors.map(({ author_id }) => <option key={author_id}>{author_id}</option>)}</datalist>
         </label>
         <div className="detail-actions"><button className="button danger" value="suspend" disabled={action.busy}>停止</button>
           <button className="button secondary" value="restore" disabled={action.busy}>停止解除</button></div>
-      </form>
-      <div className="panel form admin-panel">
+      </form>}
+      {section === 'content' && <div className="panel form admin-panel">
         <h2>コンテンツ管理</h2>
         <div className="article-filters">
           <label>種別<select value={postKind} disabled={action.busy} onChange={event => {
             const kind = event.currentTarget.value
             setPostKind(kind)
-            void action.run(() => load(offset, 0, kind))
+            void action.run(() => load(0, { kind }))
           }}><option value="all">すべて</option><option value="ai">AI生成</option><option value="member">ユーザー投稿</option><option value="official">公式コンテンツ</option></select></label>
           <label>状態<select value={postState} disabled={action.busy} onChange={event => {
             const state = event.currentTarget.value
             setPostState(state)
-            void action.run(() => load(offset, 0, postKind, state))
+            void action.run(() => load(0, { state }))
           }}>
             <option value="all">すべて</option>
             <optgroup label="公開状態">
@@ -1119,7 +1172,7 @@ export function AdminPanel() {
           <label>並び順<select value={postSort} disabled={action.busy} onChange={event => {
             const sort = event.currentTarget.value
             setPostSort(sort)
-            void action.run(() => load(offset, 0, postKind, postState, sort))
+            void action.run(() => load(0, { sort }))
           }}><option value="updated">更新が新しい順</option><option value="newest">作成が新しい順</option><option value="oldest">作成が古い順</option></select></label>
         </div>
         {!data.posts.length && <p className="admin-empty">条件に一致するコンテンツや生成記録はありません。</p>}
@@ -1231,20 +1284,14 @@ export function AdminPanel() {
             </details>
           })}
         </div>
-        {(articleOffset > 0 || data.articleNext !== null) && <nav className="detail-actions admin-pagination" aria-label="コンテンツ一覧のページ送り">
-          {articleOffset > 0 && <button className="button secondary" disabled={action.busy}
-            onClick={() => void action.run(() => load(offset, Math.max(0, articleOffset - 30)))}>前へ</button>}
-          {data.articleNext !== null && <button className="button secondary" disabled={action.busy}
-            onClick={() => void action.run(() => load(offset, data.articleNext!))}>次へ</button>}
-        </nav>}
-      </div>
-      <div className="panel form admin-panel">
+      </div>}
+      {section === 'reports' && <div className="panel form admin-panel">
         <h2>通報</h2>
         <div className="article-filters">
           <label>対応状態<select value={reportHandling} disabled={action.busy} onChange={event => {
             const handling = event.currentTarget.value
             setReportHandling(handling)
-            void action.run(() => load(0, 0, postKind, postState, postSort, handling, reportPostState))
+            void action.run(() => load(0, { reportHandling: handling }))
           }}>
             <option value="all">すべて</option>
             <option value="needs_review">管理者確認待ち</option>
@@ -1256,7 +1303,7 @@ export function AdminPanel() {
           <label>投稿状態<select value={reportPostState} disabled={action.busy} onChange={event => {
             const state = event.currentTarget.value
             setReportPostState(state)
-            void action.run(() => load(0, 0, postKind, postState, postSort, reportHandling, state))
+            void action.run(() => load(0, { reportState: state }))
           }}>
             <option value="all">すべて</option>
             <option value="report_scheduled">通報による自動非表示予定</option>
@@ -1267,7 +1314,8 @@ export function AdminPanel() {
             <option value="missing">対象投稿なし</option>
           </select></label>
         </div>
-        {!data.reports.length && <p className="admin-empty">通報はありません。</p>}
+        {!data.reports.length && <p className="admin-empty">{reportHandling === 'needs_review' && reportPostState === 'all'
+          ? '管理者確認待ちの通報はありません。' : '条件に一致する通報はありません。'}</p>}
         <div className="admin-case-list">
           {data.reports.map(report => {
             const postTags = parsePostTags(report.post_tags)
@@ -1369,27 +1417,31 @@ export function AdminPanel() {
             </details>
           })}
         </div>
-      </div>
-      <div className="panel form admin-panel">
+      </div>}
+      {section === 'claims' && <div className="panel form admin-panel">
         <h2>権利侵害の申出</h2>
-        {!data.claims.length && <p className="admin-empty">権利侵害の申出はありません。</p>}
+        {submissionFilter}
+        {!data.claims.length && <p className="admin-empty">{submissionHandling === 'open'
+          ? '未対応の申出はありません。'
+          : submissionHandling === 'completed' ? '対応済みの申出はありません。' : '権利侵害の申出はありません。'}</p>}
         <div className="admin-case-list">
           {data.claims.map(claim => {
             const notificationStatus = claim.notified_at !== null
               ? { label: 'メール通知済み', status: 'public', description: '管理者へのメール通知は送信済みです。' }
-              : claim.notification_attempts >= 5
-                ? { label: '自動再送停止', status: 'failed', description: 'メール送信が5回失敗したため、自動再送を停止しました。' }
-                : claim.created_at <= Date.now() - 23 * 3_600_000
-                  ? { label: '自動再送停止', status: 'failed', description: '受付から23時間を過ぎたため、自動通知の対象外です。' }
-                  : { label: 'メール通知待ち', status: 'queued', description: '管理者へのメール通知を再試行中です。' }
+              : claim.completed_at !== null
+                ? { label: '自動再送停止', status: 'failed', description: '対応済みのため、メール通知は再送されません。' }
+                : claim.notification_attempts >= submissionNotificationMaxAttempts
+                  ? { label: '自動再送停止', status: 'failed', description: 'メール送信が5回失敗したため、自動再送を停止しました。' }
+                  : claim.created_at <= Date.now() - submissionNotificationWindowMs
+                    ? { label: '自動再送停止', status: 'failed', description: '受付から23時間を過ぎたため、自動通知の対象外です。' }
+                    : { label: 'メール通知待ち', status: 'queued', description: '管理者へのメール通知を再試行中です。' }
             return <details className="admin-case" key={claim.id}>
               <summary>
                 <ChevronRight size={17} aria-hidden />
                 <span className="admin-case-heading">
                   <span className="admin-case-badges">
-                    <span className="admin-badge" data-status="rejected">未対応</span>
-                    <span className="admin-badge" data-status={notificationStatus.status} title={notificationStatus.description}>
-                      {notificationStatus.label}
+                    <span className="admin-badge" data-status={claim.completed_at === null ? 'rejected' : 'held'}>
+                      {claim.completed_at === null ? '未対応' : '対応済み'}
                     </span>
                   </span>
                   <strong className="admin-case-summary-copy">{claim.details}</strong>
@@ -1408,31 +1460,41 @@ export function AdminPanel() {
                   <p className="admin-case-copy">{claim.details}</p>
                 </div>
                 <div className="admin-case-meta">
+                  <span>通知状況 <span className="admin-badge" data-status={notificationStatus.status} title={notificationStatus.description}>
+                    {notificationStatus.label}
+                  </span></span>
                   <span>申出ID <code>{claim.id}</code></span>
                   <span>連絡先 <a className="text-link" href={`mailto:${claim.email}`}>{claim.email}</a></span>
+                  {claim.completed_at !== null && <span>対応完了 <strong>{new Date(claim.completed_at).toLocaleString('ja-JP')}</strong></span>}
                 </div>
                 <div className="admin-case-actions">
-                  <button className="button danger" disabled={action.busy} onClick={() => askConfirmation({
-                    action: 'close_claim', id: claim.id, text: '対応済みの申出と連絡先を削除しますか？',
-                  })}>対応済みにして削除</button>
+                  <button className="button secondary" disabled={action.busy}
+                    onClick={() => change(claim.completed_at === null ? 'close_claim' : 'reopen_claim', claim.id)}>
+                    {claim.completed_at === null ? '対応済みにする' : '未対応に戻す'}
+                  </button>
                 </div>
               </div>
             </details>
           })}
         </div>
-      </div>
-      <div className="panel form admin-panel">
+      </div>}
+      {section === 'inquiries' && <div className="panel form admin-panel">
         <h2>お問い合わせ</h2>
-        {!data.inquiries.length && <p className="admin-empty">お問い合わせはありません。</p>}
+        {submissionFilter}
+        {!data.inquiries.length && <p className="admin-empty">{submissionHandling === 'open'
+          ? '未対応のお問い合わせはありません。'
+          : submissionHandling === 'completed' ? '対応済みのお問い合わせはありません。' : 'お問い合わせはありません。'}</p>}
         <div className="admin-case-list">
           {data.inquiries.map(inquiry => {
             const notificationStatus = inquiry.notified_at !== null
               ? { label: 'メール通知済み', status: 'public', description: '管理者へのメール通知は送信済みです。' }
-              : inquiry.notification_attempts >= 5
-                ? { label: '自動再送停止', status: 'failed', description: 'メール送信が5回失敗したため、自動再送を停止しました。' }
-                : inquiry.created_at <= Date.now() - 23 * 3_600_000
-                  ? { label: '自動再送停止', status: 'failed', description: '受付から23時間を過ぎたため、自動通知の対象外です。' }
-                  : { label: 'メール通知待ち', status: 'queued', description: '管理者へのメール通知を再試行中です。' }
+              : inquiry.completed_at !== null
+                ? { label: '自動再送停止', status: 'failed', description: '対応済みのため、メール通知は再送されません。' }
+                : inquiry.notification_attempts >= submissionNotificationMaxAttempts
+                  ? { label: '自動再送停止', status: 'failed', description: 'メール送信が5回失敗したため、自動再送を停止しました。' }
+                  : inquiry.created_at <= Date.now() - submissionNotificationWindowMs
+                    ? { label: '自動再送停止', status: 'failed', description: '受付から23時間を過ぎたため、自動通知の対象外です。' }
+                    : { label: 'メール通知待ち', status: 'queued', description: '管理者へのメール通知を再試行中です。' }
             return <details className="admin-case" key={inquiry.id}>
               <summary>
                 <ChevronRight size={17} aria-hidden />
@@ -1440,9 +1502,6 @@ export function AdminPanel() {
                   <span className="admin-case-badges">
                     <span className="admin-badge" data-status={inquiry.completed_at === null ? 'rejected' : 'held'}>
                       {inquiry.completed_at === null ? '未対応' : '対応済み'}
-                    </span>
-                    <span className="admin-badge" data-status={notificationStatus.status} title={notificationStatus.description}>
-                      {notificationStatus.label}
                     </span>
                   </span>
                   <strong>{inquiry.subject}</strong>
@@ -1469,6 +1528,9 @@ export function AdminPanel() {
                   </div>
                 </div>
                 <div className="admin-case-meta">
+                  <span>通知状況 <span className="admin-badge" data-status={notificationStatus.status} title={notificationStatus.description}>
+                    {notificationStatus.label}
+                  </span></span>
                   <span>受付番号 <code>{inquiry.id}</code></span>
                   {inquiry.completed_at !== null && <span>対応完了 <strong>{new Date(inquiry.completed_at).toLocaleString('ja-JP')}</strong></span>}
                 </div>
@@ -1485,10 +1547,19 @@ export function AdminPanel() {
             </details>
           })}
         </div>
-      </div>
-      {(offset > 0 || data.next !== null) && <nav className="detail-actions admin-pagination" aria-label="通報・権利侵害の申出・お問い合わせのページ送り">
-        {offset > 0 && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(() => load(Math.max(0, offset - 30)))}>前へ</button>}
-        {data.next !== null && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(() => load(data.next!))}>次へ</button>}
+      </div>}
+      {(offset > 0 || data.next !== null) && <nav className="admin-pagination" aria-label={`${adminSectionLabels[section]}のページ送り`}>
+        <button type="button" className="button secondary" aria-label="前へ" title="前へ"
+          disabled={action.busy || offset === 0} onClick={() => turnPage(Math.max(0, offset - adminPageSize))}>
+          <ChevronLeft size={22} aria-hidden="true" />
+        </button>
+        <span className="admin-pagination-page" role="status" aria-atomic="true">{Math.floor(offset / adminPageSize) + 1}ページ目</span>
+        <button type="button" className="button secondary" aria-label="次へ" title="次へ"
+          disabled={action.busy || data.next === null} onClick={() => {
+            if (data.next !== null) turnPage(data.next)
+          }}>
+          <ChevronRight size={22} aria-hidden="true" />
+        </button>
       </nav>}
     </>}
     {confirmation && <Modal title={confirmation.text} onClose={() => setConfirmation(null)}>
