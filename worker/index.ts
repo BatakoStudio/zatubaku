@@ -712,9 +712,13 @@ app.get('/api/admin', async c => {
   const offset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('offset') || '0')
   const kind = parse(z.enum(['all', 'ai', 'member', 'official']), c.req.query('kind') || 'all')
   const state = parse(z.enum(['all', 'publication_all', 'review_all', 'generation_all',
-    'draft', 'public', 'hidden', 'deleted', 'queued', 'running',
+    'draft', 'public', 'hidden', 'report_hidden', 'report_scheduled', 'deleted', 'queued', 'running',
     'approved', 'rejected', 'held', 'failed', 'generation_queued', 'generation_running',
     'generation_failed', 'generation_skipped', 'generation_generated']), c.req.query('state') || 'all')
+  const reportHandling = parse(z.enum(['all', 'needs_review', 'reviewed', 'accepted', 'rejected', 'unknown']),
+    c.req.query('reportHandling') || 'all')
+  const reportPostState = parse(z.enum(['all', 'public', 'hidden', 'report_hidden', 'report_scheduled', 'deleted', 'missing']),
+    c.req.query('reportState') || 'all')
   const sort = parse(z.enum(['updated', 'newest', 'oldest']), c.req.query('sort') || 'updated')
   const articleOffset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('articleOffset') || '0')
   const order = { updated: 'activity_at DESC', newest: 'created_at DESC', oldest: 'created_at ASC' }[sort]
@@ -723,7 +727,12 @@ app.get('/api/admin', async c => {
     c.env.DB.prepare(`
       WITH articles AS (
         SELECT p.id, p.title, p.body, p.source, p.kind, p.author_id, p.hide_at,
-          CASE WHEN p.status = 'public' AND p.hide_at <= ?1 THEN 'hidden' ELSE p.status END AS status,
+          CASE
+            WHEN p.status = 'hidden' AND p.hidden_reason = 'report_timeout' THEN 'report_hidden'
+            WHEN p.status = 'public' AND p.hide_at <= ?1 THEN 'report_hidden'
+            ELSE p.status
+          END AS status,
+          CASE WHEN p.status = 'public' AND p.hide_at > ?1 THEN 'report_scheduled' END AS report_schedule_state,
           (p.kind = 'official' OR p.reviewed_version = p.content_version) AS can_publish,
           r.id IS NOT NULL AS has_review, r.state AS review_state, r.reason AS review_reason,
           r.error AS review_error, r.model AS review_model, g.model AS generation_model, g.error AS generation_error,
@@ -744,26 +753,47 @@ app.get('/api/admin', async c => {
         LEFT JOIN ai_generations g ON g.post_id = p.id
         WHERE ?2 = 'all' OR p.kind = ?2
         UNION ALL
-        SELECT g.id, '', '', '', 'ai', NULL, NULL, 'generation_' || g.state,
+        SELECT g.id, '', '', '', 'ai', NULL, NULL, 'generation_' || g.state, NULL,
           0, 0, NULL, NULL, NULL, NULL, g.model, g.error, g.state, g.created_at, g.created_at, 0, NULL, NULL, NULL,
           '', '[]', NULL, NULL
         FROM ai_generations g
         WHERE ?2 IN ('all', 'ai') AND g.post_id IS NULL
       )
       SELECT * FROM articles WHERE ?3 = 'all'
-        OR status = ?3 OR review_state = ?3 OR 'generation_' || generation_state = ?3
-        OR (?3 = 'publication_all' AND status IN ('draft', 'public', 'hidden', 'deleted'))
+        OR status = ?3 OR report_schedule_state = ?3 OR review_state = ?3 OR 'generation_' || generation_state = ?3
+        OR (?3 = 'publication_all' AND (status IN ('draft', 'public', 'hidden', 'report_hidden', 'deleted')
+          OR report_schedule_state = 'report_scheduled'))
         OR (?3 = 'review_all' AND review_state IN ('queued', 'running', 'approved', 'rejected', 'held', 'failed'))
         OR (?3 = 'generation_all' AND generation_state IN ('queued', 'running', 'failed', 'skipped', 'generated'))
       ORDER BY ${order}, id LIMIT 31 OFFSET ?4
     `).bind(now, kind, state, articleOffset),
     c.env.DB.prepare(`
-      SELECT r.id, r.post_id, r.reason, r.active, r.created_at, r.notified_at, r.notification_attempts,
-        p.title AS post_title, p.body AS post_body, p.kind AS post_kind, p.status AS post_status,
-        p.author_id, p.category AS post_category, p.tags AS post_tags, p.source AS post_source
+      SELECT r.id, r.post_id, r.reason, r.active, r.resolution, r.resolved_at,
+        r.created_at, r.notified_at, r.notification_attempts,
+        p.title AS post_title, p.body AS post_body, p.kind AS post_kind,
+        CASE
+          WHEN p.status = 'hidden' AND p.hidden_reason = 'report_timeout' THEN 'report_hidden'
+          WHEN p.status = 'public' AND p.hide_at <= ? THEN 'report_hidden'
+          ELSE p.status
+        END AS post_status,
+        p.author_id, p.category AS post_category, p.tags AS post_tags, p.source AS post_source,
+        p.hide_at AS post_hide_at
       FROM reports r LEFT JOIN posts p ON p.id = r.post_id
+      WHERE (?3 = 'all' OR (?3 = 'needs_review' AND r.active = 1) OR (?3 = 'reviewed' AND r.active = 0)
+        OR (?3 = 'accepted' AND r.active = 0 AND r.resolution = 'accepted')
+        OR (?3 = 'rejected' AND r.active = 0 AND r.resolution = 'rejected')
+        OR (?3 = 'unknown' AND r.active = 0 AND r.resolution IS NULL))
+        AND (?4 = 'all'
+          OR (?4 = 'missing' AND p.id IS NULL)
+          OR (?4 = 'report_hidden' AND (
+            (p.status = 'hidden' AND p.hidden_reason = 'report_timeout')
+            OR (p.status = 'public' AND p.hide_at <= ?1)))
+          OR (?4 = 'report_scheduled' AND p.status = 'public' AND p.hide_at > ?1)
+          OR (?4 = 'hidden' AND p.status = 'hidden' AND p.hidden_reason != 'report_timeout')
+          OR (?4 = 'public' AND p.status = 'public' AND (p.hide_at IS NULL OR p.hide_at > ?1))
+          OR (?4 = 'deleted' AND p.status = 'deleted'))
       ORDER BY r.created_at DESC, r.id LIMIT 31 OFFSET ?
-    `).bind(offset),
+    `).bind(now, offset, reportHandling, reportPostState, offset),
     c.env.DB.prepare('SELECT id, post_link, email, details, created_at, notified_at, notification_attempts FROM rights_claims ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
     c.env.DB.prepare('SELECT name, value FROM settings'),
     c.env.DB.prepare('SELECT id, email, subject, body, created_at, completed_at, notified_at, notification_attempts FROM inquiries ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
@@ -777,7 +807,7 @@ app.get('/api/admin', async c => {
 app.post('/api/admin', async c => {
   const admin = await requireAdmin(c)
   const data = await input(c, z.discriminatedUnion('action', [
-    z.object({ action: z.enum(['hide', 'publish', 'delete', 'dismiss', 'close_claim', 'complete_inquiry', 'reopen_inquiry', 'delete_inquiry']), id: idSchema }),
+    z.object({ action: z.enum(['hide', 'hide_report', 'publish', 'delete', 'dismiss', 'close_claim', 'complete_inquiry', 'reopen_inquiry', 'delete_inquiry']), id: idSchema }),
     z.object({ action: z.enum(['suspend', 'restore']), id: z.string().min(1).max(128) }),
     z.object({ action: z.literal('switch'), id: z.enum(['member_posts', 'registrations', 'ai']), value: z.boolean() }),
   ]))
@@ -785,10 +815,30 @@ app.post('/api/admin', async c => {
   const prepare = (statement: string, ...values: unknown[]) => c.env.DB.prepare(statement).bind(...values)
   let changes: D1PreparedStatement[]
   switch (data.action) {
+    case 'hide_report': {
+      const [, , resolved] = await c.env.DB.batch([
+        prepare(`INSERT INTO audit SELECT ?, ?, 'hide_report', ?, ?
+          WHERE EXISTS (SELECT 1 FROM reports r JOIN posts p ON p.id = r.post_id
+            WHERE r.id = ? AND r.active = 1 AND p.status != 'deleted')`,
+        crypto.randomUUID(), admin.id, data.id, now, data.id),
+        prepare(`UPDATE posts SET status = 'hidden', hidden_reason = 'admin', updated_at = ?,
+          moderation_reason = '通報を受けて管理者が非公開'
+          WHERE id = (SELECT post_id FROM reports WHERE id = ? AND active = 1) AND status != 'deleted'`,
+        now, data.id),
+        prepare(`UPDATE reports SET active = 0, resolution = 'accepted', resolved_at = ? WHERE id = ? AND active = 1
+          AND EXISTS (SELECT 1 FROM posts WHERE posts.id = reports.post_id
+            AND posts.status = 'hidden' AND posts.hidden_reason = 'admin')`, now, data.id),
+      ])
+      if (!resolved.meta.changes) throw new HTTPException(404, { message: '対象が見つからないか、操作できません。' })
+      return c.json({ ok: true })
+    }
     case 'hide':
+      changes = [prepare("UPDATE posts SET status = 'hidden', hidden_reason = 'admin', updated_at = ?, moderation_reason = '管理者による非公開' WHERE id = ? AND status != 'deleted'",
+        now, data.id)]
+      break
     case 'delete':
-      changes = [prepare('UPDATE posts SET status = ?, updated_at = ?, moderation_reason = ? WHERE id = ? AND status != ?',
-        data.action === 'hide' ? 'hidden' : 'deleted', now, '管理者による公開制限', data.id, 'deleted')]
+      changes = [prepare("UPDATE posts SET status = 'deleted', hidden_reason = NULL, updated_at = ?, moderation_reason = '管理者による削除' WHERE id = ? AND status != 'deleted'",
+        now, data.id)]
       break
     case 'publish': {
       const reviewed = await c.env.DB.prepare("SELECT 1 FROM posts WHERE id = ? AND (kind = 'official' OR reviewed_version = content_version)").bind(data.id).first()
@@ -808,8 +858,8 @@ app.post('/api/admin', async c => {
         throw new HTTPException(409, { message: '審査に合格した版のみ公開できます。' })
       }
       changes = [
-        prepare("UPDATE posts SET status = 'public', updated_at = ?, hide_at = NULL, moderation_reason = NULL WHERE id = ? AND status != 'deleted' AND (kind = 'official' OR reviewed_version = content_version) AND (source != '' OR kind = 'ai') AND body != '' AND (kind != 'member' OR author_id IS NOT NULL)", now, data.id),
-        prepare("UPDATE reports SET active = 0 WHERE post_id = ? AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND status = 'public' AND hide_at IS NULL AND (kind = 'official' OR reviewed_version = content_version))", data.id, data.id),
+        prepare("UPDATE posts SET status = 'public', hidden_reason = NULL, updated_at = ?, hide_at = NULL, moderation_reason = NULL WHERE id = ? AND status != 'deleted' AND (kind = 'official' OR reviewed_version = content_version) AND (source != '' OR kind = 'ai') AND body != '' AND (kind != 'member' OR author_id IS NOT NULL)", now, data.id),
+        prepare("UPDATE reports SET active = 0, resolution = 'rejected', resolved_at = ? WHERE post_id = ? AND active = 1 AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND status = 'public' AND hide_at IS NULL AND (kind = 'official' OR reviewed_version = content_version))", now, data.id, data.id),
       ]
       break
     }
@@ -818,7 +868,17 @@ app.post('/api/admin', async c => {
       const [, updated] = await c.env.DB.batch([
         prepare('INSERT INTO audit SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM reports WHERE id = ? AND active = 1)',
           crypto.randomUUID(), admin.id, data.action, data.id, now, data.id),
-        prepare('UPDATE reports SET active = 0 WHERE id = ? AND active = 1', data.id),
+        prepare("UPDATE reports SET active = 0, resolution = 'rejected', resolved_at = ? WHERE id = ? AND active = 1", now, data.id),
+        prepare(`UPDATE posts SET
+            status = CASE WHEN hidden_reason = 'report_timeout' THEN 'public' ELSE status END,
+            hidden_reason = CASE WHEN hidden_reason = 'report_timeout' THEN NULL ELSE hidden_reason END,
+            hide_at = NULL, moderation_reason = NULL, updated_at = ?
+          WHERE id = (SELECT post_id FROM reports WHERE id = ?)
+            AND NOT EXISTS (SELECT 1 FROM reports WHERE post_id = posts.id AND active = 1)
+            AND (hidden_reason = 'report_timeout'
+              OR (status = 'public' AND hide_at IS NOT NULL AND moderation_reason IN (
+                '個人情報・プライバシー侵害の通報', '著作権侵害の通報', '誹謗中傷の通報', '利用者からの通報'
+              )))`, now, data.id),
       ])
       if (!updated.meta.changes) throw new HTTPException(404, { message: '対象が見つからないか、操作できません。' })
       return c.json({ ok: true })
@@ -864,6 +924,20 @@ app.post('/api/admin', async c => {
 
 app.all('/api/*', c => c.json({ error: 'ページが見つかりません。' }, 404))
 
+async function hideDueReportedPosts(env: Bindings, now: number) {
+  await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO audit (id, actor_id, action, target, created_at)
+      SELECT lower(hex(randomblob(16))), NULL, 'report_auto_hide', id, ?
+      FROM posts WHERE status = 'public' AND hide_at IS NOT NULL AND hide_at <= ?
+    `).bind(now, now),
+    env.DB.prepare(`
+      UPDATE posts SET status = 'hidden', hidden_reason = 'report_timeout', updated_at = ?
+      WHERE status = 'public' AND hide_at IS NOT NULL AND hide_at <= ?
+    `).bind(now, now),
+  ])
+}
+
 export default {
   fetch: app.fetch,
   async scheduled(event: ScheduledController, env: Bindings) {
@@ -877,6 +951,7 @@ export default {
         await cleanRegistration(env)
         await maintainInquiries(env)
       }
+      await hideDueReportedPosts(env, event.scheduledTime)
       await editorialTick(env, event.scheduledTime)
     }
   },

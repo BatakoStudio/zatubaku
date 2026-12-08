@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowLeft, ArrowUpRight, ChevronRight, Cloud, ExternalLink, Fingerprint, Flag, Ghost, History, Mail, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
+import { ArrowLeft, ArrowUpRight, ChevronRight, Clock, Cloud, ExternalLink, Fingerprint, Flag, Ghost, History, Mail, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
 import { api, ApiError, auth, type Config, type ModerationMatch, type Viewer } from './client'
 import { categories, limits, reportReasons, type Card, type OwnPost, type Post } from './content'
 import { AiBadge, BakuProfile, BiteIcon, Category, CloudShape, Modal, ReleasedCloud, Turnstile } from './ui'
@@ -111,6 +111,23 @@ function AdminPostTaxonomy({ category, tags }: { category: string | null; tags: 
 
 function adminPostKindLabel(kind: string | null) {
   return kind === 'member' ? 'ユーザー投稿' : kind === 'ai' ? 'AI生成' : kind === 'official' ? '公式コンテンツ' : '投稿なし'
+}
+
+function reportHideDeadline(report: { post_status: string | null; post_hide_at: number | null }) {
+  if (report.post_status === null) return { label: '対象投稿なし', dateLabel: null, date: null, expired: true }
+  if (report.post_status === 'deleted') return { label: '投稿は削除済み', dateLabel: null, date: null, expired: true }
+  if (report.post_status === 'hidden') return { label: '管理者による非公開', dateLabel: null, date: null, expired: true }
+  if (report.post_status === 'report_hidden') {
+    const date = report.post_hide_at === null ? null : new Date(report.post_hide_at).toLocaleString('ja-JP', { dateStyle: 'medium', timeStyle: 'short' })
+    return { label: '通報による自動非表示済み', dateLabel: '非表示日時', date, expired: true }
+  }
+  if (report.post_hide_at !== null) {
+    const date = new Date(report.post_hide_at).toLocaleString('ja-JP', { dateStyle: 'medium', timeStyle: 'short' })
+    if (report.post_hide_at <= Date.now()) return { label: '公開期限到来', dateLabel: '期限日時', date, expired: true }
+  }
+  if (report.post_hide_at === null) return { label: '非表示期限なし', dateLabel: null, date: null, expired: false }
+  const date = new Date(report.post_hide_at).toLocaleString('ja-JP', { dateStyle: 'medium', timeStyle: 'short' })
+  return { label: '通報による自動非表示予定', dateLabel: '予定日時', date, expired: false }
 }
 
 
@@ -819,9 +836,14 @@ export function ContactPanel({ config }: { config: Config }) {
 }
 
 const adminArticleStates: Record<string, string> = {
-  draft: '下書き', public: '公開中', hidden: '非公開', deleted: '削除済み',
+  draft: '下書き', public: '公開中', hidden: '管理者による非公開',
+  report_hidden: '通報による自動非表示済み', report_scheduled: '通報による自動非表示予定', deleted: '削除済み',
   queued: '審査待ち', running: '審査中', approved: '審査合格', rejected: '審査不合格', held: '審査保留', failed: '審査エラー',
   generation_queued: '生成待ち', generation_running: '生成中', generation_failed: '生成失敗', generation_skipped: '生成見送り', generation_generated: '生成済み',
+}
+
+const reportResolutionLabels: Record<string, string> = {
+  accepted: '通報を受け入れ', rejected: '通報を却下',
 }
 
 type AdminData = {
@@ -832,11 +854,12 @@ type AdminData = {
     review_title: string | null; review_body: string | null; review_source: string | null
     category: string; tags: string; review_category: string | null; review_tags: string | null }[]
   reports: {
-    id: string; post_id: string; reason: keyof typeof reportReasons; active: number; created_at: number
+    id: string; post_id: string; reason: keyof typeof reportReasons; active: number
+    resolution: 'accepted' | 'rejected' | null; resolved_at: number | null; created_at: number
     notified_at: number | null; notification_attempts: number
     post_title: string | null; post_body: string | null; post_kind: string | null
     post_status: string | null; author_id: string | null; post_category: string | null
-    post_tags: string | null; post_source: string | null
+    post_tags: string | null; post_source: string | null; post_hide_at: number | null
   }[]
   claims: { id: string; post_link: string; email: string; details: string; created_at: number; notified_at: number | null; notification_attempts: number }[]
   inquiries: { id: string; email: string; subject: string; body: string; created_at: number; completed_at: number | null; notified_at: number | null; notification_attempts: number }[]
@@ -991,10 +1014,19 @@ export function AdminPanel() {
   const [postKind, setPostKind] = useState('all')
   const [postState, setPostState] = useState('all')
   const [postSort, setPostSort] = useState('updated')
+  const [reportHandling, setReportHandling] = useState('all')
+  const [reportPostState, setReportPostState] = useState('all')
+  const [reportDecision, setReportDecision] = useState<{
+    id: string; decision: 'accept' | 'reject' | null; alreadyHidden: boolean; unavailable: boolean
+  } | null>(null)
   const [confirmation, setConfirmation] = useState<{ action: string; id: string; text: string } | null>(null)
   const action = useAction()
-  async function load(page = offset, articlePage = articleOffset, kind = postKind, state = postState, sort = postSort) {
-    const params = new URLSearchParams({ offset: String(page), articleOffset: String(articlePage), kind, state, sort })
+  async function load(page = offset, articlePage = articleOffset, kind = postKind, state = postState, sort = postSort,
+    handling = reportHandling, reportState = reportPostState) {
+    const params = new URLSearchParams({
+      offset: String(page), articleOffset: String(articlePage), kind, state, sort,
+      reportHandling: handling, reportState,
+    })
     setData(await api<AdminData>(`admin?${params}`))
     setOffset(page)
     setArticleOffset(articlePage)
@@ -1005,6 +1037,7 @@ export function AdminPanel() {
     void action.run(async () => {
       await api('admin', 'POST', { action: operation, id, value })
       setConfirmation(null)
+      setReportDecision(null)
       await load()
     }, '変更を保存しました。')
   }
@@ -1061,7 +1094,7 @@ export function AdminPanel() {
             <option value="all">すべて</option>
             <optgroup label="公開状態">
               <option value="publication_all">公開状態すべて</option>
-              {['draft', 'public', 'hidden', 'deleted'].map(value =>
+              {['draft', 'public', 'hidden', 'report_hidden', 'report_scheduled', 'deleted'].map(value =>
                 <option key={value} value={value}>{adminArticleStates[value]}</option>)}
             </optgroup>
             <optgroup label="審査状態">
@@ -1095,6 +1128,8 @@ export function AdminPanel() {
                 <span className="admin-case-heading">
                   <span className="admin-case-badges">
                     <span className="admin-badge" data-status={post.status}>{adminArticleStates[post.status] ?? post.status}</span>
+                    {post.status === 'public' && post.hide_at !== null && post.hide_at > Date.now() &&
+                      <span className="admin-badge" data-status="queued">{adminArticleStates.report_scheduled}</span>}
                     {post.review_state && <span className="admin-badge" data-status={post.review_state}>
                       {adminArticleStates[post.review_state] ?? post.review_state}
                     </span>}
@@ -1151,7 +1186,10 @@ export function AdminPanel() {
                   </div>
                 </section>}
                 <div className="admin-case-meta">
-                  {post.hide_at !== null && <span>公開期限 <strong>{new Date(post.hide_at).toLocaleString('ja-JP')}</strong></span>}
+                  {post.hide_at !== null && <span>
+                    {post.status === 'report_hidden' ? '自動非表示日時' : post.status === 'public' ? '自動非表示予定日時' : '通報による非表示期限'}
+                    {' '}<strong>{new Date(post.hide_at).toLocaleString('ja-JP')}</strong>
+                  </span>}
                   {post.generation_model && <span>生成モデル <strong>{post.generation_model}</strong></span>}
                   {post.generation_error && <span>生成エラー <strong>{post.generation_error}</strong></span>}
                   {post.review_model && <span>審査モデル <strong>{post.review_model}</strong></span>}
@@ -1159,7 +1197,14 @@ export function AdminPanel() {
                   {post.review_error && <span>審査エラー <strong>{post.review_error}</strong></span>}
                 </div>
                 {!!post.has_article && <div className="admin-case-actions">
-                  <button className="button secondary" disabled={action.busy || post.status === 'deleted'} onClick={() => change('hide', post.id)}>非公開</button>
+                  <button className="button secondary" disabled={action.busy || post.status === 'deleted' || post.status === 'hidden'}
+                    onClick={() => setConfirmation({
+                      action: 'hide', id: post.id, text: 'この投稿を管理者による非公開にしますか？',
+                    })}>
+                    {post.status === 'hidden' ? '管理者による非公開済み'
+                      : post.status === 'report_hidden' ? '管理者による非公開に切替'
+                        : '管理者が非公開にする'}
+                  </button>
                   <button className="button secondary" disabled={action.busy || post.status === 'deleted' || (!post.can_publish && !(post.kind === 'ai' && post.status === 'draft' && !post.has_review))}
                     onClick={() => change('publish', post.id)}>{!post.can_publish ? '審査に提出' : post.status === 'draft' ? '公開' : '再公開・通報を解除'}</button>
                   <button className="button danger" disabled={action.busy || post.status === 'deleted'} onClick={() => setConfirmation({
@@ -1179,10 +1224,38 @@ export function AdminPanel() {
       </div>
       <div className="panel form admin-panel">
         <h2>通報</h2>
+        <div className="article-filters">
+          <label>対応状態<select value={reportHandling} disabled={action.busy} onChange={event => {
+            const handling = event.currentTarget.value
+            setReportHandling(handling)
+            void action.run(() => load(0, 0, postKind, postState, postSort, handling, reportPostState))
+          }}>
+            <option value="all">すべて</option>
+            <option value="needs_review">管理者確認待ち</option>
+            <option value="reviewed">管理者確認済み</option>
+            <option value="accepted">通報を受け入れ</option>
+            <option value="rejected">通報を却下</option>
+            <option value="unknown">対応内容未記録</option>
+          </select></label>
+          <label>投稿状態<select value={reportPostState} disabled={action.busy} onChange={event => {
+            const state = event.currentTarget.value
+            setReportPostState(state)
+            void action.run(() => load(0, 0, postKind, postState, postSort, reportHandling, state))
+          }}>
+            <option value="all">すべて</option>
+            <option value="report_scheduled">通報による自動非表示予定</option>
+            <option value="report_hidden">通報による自動非表示済み</option>
+            <option value="hidden">管理者による非公開</option>
+            <option value="public">公開中</option>
+            <option value="deleted">削除済み</option>
+            <option value="missing">対象投稿なし</option>
+          </select></label>
+        </div>
         {!data.reports.length && <p className="admin-empty">通報はありません。</p>}
         <div className="admin-case-list">
           {data.reports.map(report => {
             const postTags = parsePostTags(report.post_tags)
+            const hideDeadline = reportHideDeadline(report)
             const notificationStatus = report.notified_at !== null
               ? { label: 'メール通知済み', status: 'public', description: '管理者へのメール通知は送信済みです。' }
               : report.notification_attempts >= 5
@@ -1196,8 +1269,12 @@ export function AdminPanel() {
                 <span className="admin-case-heading">
                   <span className="admin-case-badges">
                     <span className="admin-badge" data-status={report.active ? 'rejected' : 'held'}>
-                      {report.active ? '未対応' : '対応済み'}
+                      {report.active ? '管理者確認待ち' : '管理者確認済み'}
                     </span>
+                    {!report.active && <span className="admin-badge"
+                      data-status={report.resolution === 'accepted' ? 'approved' : report.resolution === 'rejected' ? 'held' : 'failed'}>
+                      {report.resolution ? reportResolutionLabels[report.resolution] : '対応内容未記録'}
+                    </span>}
                     <span className="admin-badge" data-status="queued">{reportReasons[report.reason]}</span>
                     <span className="admin-badge" data-status={notificationStatus.status} title={notificationStatus.description}>
                       {notificationStatus.label}
@@ -1205,6 +1282,12 @@ export function AdminPanel() {
                   </span>
                   <strong>{report.post_title || '対象の投稿を特定できません'}</strong>
                   <span className="admin-case-summary-copy">{report.post_body || '本文はありません。'}</span>
+                  <span className="admin-case-deadline" data-expired={hideDeadline.expired || undefined}>
+                    <span className="admin-case-deadline-state">{hideDeadline.label}</span>
+                    {hideDeadline.date && <span className="admin-case-deadline-date">
+                      <Clock size={14} aria-hidden />{hideDeadline.dateLabel} · {hideDeadline.date}
+                    </span>}
+                  </span>
                   <AdminPostTaxonomy category={report.post_category} tags={postTags} />
                   <span className="admin-case-subtitle">投稿種別 · {adminPostKindLabel(report.post_kind)}</span>
                 </span>
@@ -1230,13 +1313,20 @@ export function AdminPanel() {
                 </div>
                 <div className="admin-case-meta">
                   <span>投稿状態 <strong>{report.post_status ? adminArticleStates[report.post_status] ?? report.post_status : '投稿なし'}</strong></span>
+                  {!report.active && <span>管理者対応 <strong>{report.resolution ? reportResolutionLabels[report.resolution] : '内容未記録'}</strong></span>}
+                  {report.resolved_at !== null && <span>対応日時 <strong>{new Date(report.resolved_at).toLocaleString('ja-JP')}</strong></span>}
                   <span>投稿ID <code>{report.post_id}</code></span>
                   {report.author_id && <span>投稿者ID <code>{report.author_id}</code></span>}
                   <span>通報ID <code>{report.id}</code></span>
                 </div>
                 <div className="admin-case-actions">
-                  <button className="button secondary" onClick={() => change('dismiss', report.id)} disabled={action.busy || !report.active}>
-                    {report.active ? '通報を却下' : '対応済み'}
+                  <button className="button secondary" onClick={() => setReportDecision({
+                    id: report.id,
+                    decision: null,
+                    alreadyHidden: report.post_status === 'hidden' || report.post_status === 'report_hidden',
+                    unavailable: report.post_status === null || report.post_status === 'deleted',
+                  })} disabled={action.busy || !report.active}>
+                    {report.active ? '通報への対応を選ぶ' : '管理者確認済み'}
                   </button>
                 </div>
               </div>
@@ -1368,6 +1458,40 @@ export function AdminPanel() {
     {confirmation && <Modal title={confirmation.text} onClose={() => setConfirmation(null)}>
       <Notice text={action.message} />
       <button className="button danger" disabled={action.busy} onClick={() => change(confirmation.action, confirmation.id)}>確定する</button>
+    </Modal>}
+    {reportDecision && <Modal title="通報への対応を選択" onClose={() => !action.busy && setReportDecision(null)}>
+      <p className="fine">受け入れるか却下するか、どちらか一方を選んで確定してください。</p>
+      <div className="report-decision-options">
+        <label className="report-decision-option">
+          <input type="radio" name="report-decision" checked={reportDecision.decision === 'accept'}
+            disabled={action.busy || reportDecision.unavailable}
+            onChange={() => setReportDecision(current => current ? { ...current, decision: 'accept' } : current)} />
+          <span>
+            <strong>{reportDecision.alreadyHidden ? '通報を受け入れて非公開を確定する' : '通報を受け入れて投稿を非公開にする'}</strong>
+            <small>{reportDecision.unavailable ? '対象投稿がないか削除済みのため選択できません。'
+              : '投稿を非公開にし、この通報を対応済みにします。'}</small>
+          </span>
+        </label>
+        <label className="report-decision-option">
+          <input type="radio" name="report-decision" checked={reportDecision.decision === 'reject'}
+            disabled={action.busy}
+            onChange={() => setReportDecision(current => current ? { ...current, decision: 'reject' } : current)} />
+          <span>
+            <strong>通報を却下する</strong>
+            <small>{reportDecision.alreadyHidden
+              ? '他に有効な通報がなければ、通報による非公開を解除します。管理者による非公開は維持します。'
+              : 'この通報を対応済みにします。'}</small>
+          </span>
+        </label>
+      </div>
+      <Notice text={action.message} />
+      <div className="detail-actions">
+        <button className="button secondary" disabled={action.busy} onClick={() => setReportDecision(null)}>キャンセル</button>
+        <button className="button primary" disabled={action.busy || reportDecision.decision === null}
+          onClick={() => change(reportDecision.decision === 'accept' ? 'hide_report' : 'dismiss', reportDecision.id)}>
+          選択した対応を確定
+        </button>
+      </div>
     </Modal>}
   </section>
 }

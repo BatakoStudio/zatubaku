@@ -139,6 +139,8 @@ SET reason = CASE id
     WHEN '4beac1b2-3b73-4e16-a3de-801c95b11110' THEN 'inappropriate'
   END,
   active = 1,
+  resolution = NULL,
+  resolved_at = NULL,
   created_at = CASE id
     WHEN '4beac1b2-3b73-4e16-a3de-801c95b11110'
       THEN CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 345600000

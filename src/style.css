@@ -496,7 +496,7 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 }
 .admin-badge[data-status="public"] { background: var(--mint); color: var(--mint-ink); }
 .admin-badge:is([data-status="approved"]) { background: var(--mint); color: var(--mint-ink); }
-.admin-badge:is([data-status="hidden"], [data-status="deleted"], [data-status="rejected"], [data-status="failed"]) {
+.admin-badge:is([data-status="hidden"], [data-status="report_hidden"], [data-status="deleted"], [data-status="rejected"], [data-status="failed"]) {
   background: var(--peach); color: var(--peach-ink);
 }
 .admin-badge[data-status="held"] { background: var(--soft); color: var(--muted); }
@@ -528,6 +528,17 @@ h2 { font-size: 1.14rem; font-weight: 800; }
   overflow: hidden; color: var(--muted); font-size: .82rem; line-height: 1.65;
 }
 .admin-case-subtitle { color: var(--muted); font-size: .76rem; }
+.admin-case-deadline { display: grid; justify-items: start; gap: 4px; width: fit-content; }
+.admin-case-deadline-state {
+  padding: 3px 8px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--frame));
+  border-radius: 999px; background: color-mix(in srgb, var(--accent) 12%, var(--background));
+  color: var(--accent); font-size: .71rem; font-weight: 700;
+}
+.admin-case-deadline[data-expired="true"] .admin-case-deadline-state {
+  border-color: color-mix(in srgb, var(--peach-ink) 45%, var(--frame));
+  background: var(--peach); color: var(--peach-ink);
+}
+.admin-case-deadline-date { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: .73rem; font-weight: 600; }
 .admin-taxonomy { display: flex; flex-wrap: wrap; align-items: center; gap: 9px 22px; }
 .admin-taxonomy-field { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; }
 .admin-taxonomy-label { color: var(--muted); font-size: .68rem; font-weight: 720; letter-spacing: .04em; }
@@ -568,6 +579,16 @@ h2 { font-size: 1.14rem; font-weight: 800; }
   display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start;
   gap: 9px; padding-top: 14px; border-top: 1px solid var(--frame);
 }
+.report-decision-options { display: grid; gap: 10px; margin: 18px 0; }
+.report-decision-option {
+  display: flex; align-items: flex-start; gap: 11px; padding: 13px;
+  border: 1px solid var(--frame); border-radius: 12px; background: var(--background); cursor: pointer;
+}
+.report-decision-option:has(input:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--background)); }
+.report-decision-option input { margin-top: 4px; accent-color: var(--accent); }
+.report-decision-option > span { display: grid; gap: 4px; }
+.report-decision-option strong { font-size: .85rem; }
+.report-decision-option small { color: var(--muted); font-size: .75rem; line-height: 1.5; }
 .admin-empty {
   margin: 10px 0 0; padding: 18px; border: 1px dashed var(--frame); border-radius: 12px;
   color: var(--muted); text-align: center; font-size: .86rem;

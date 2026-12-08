@@ -515,16 +515,77 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.equal(claims.length, 1)
   const reportedPost = reports.find(report => report.post_id === id)
   assert.equal(reportedPost.reason, 'copyright')
+  assert.equal(reportedPost.resolution, 'rejected')
+  assert.ok(reportedPost.resolved_at)
   assert.equal(reportedPost.post_title, draft.title)
   assert.equal(reportedPost.post_body, draft.body)
   assert.equal(reportedPost.post_category, draft.category)
   assert.equal(reportedPost.post_tags, JSON.stringify(draft.tags))
   assert.equal(reportedPost.post_source, draft.source)
   assert.equal(reportedPost.author_id, 'writer-fixture')
+  assert.equal(reportedPost.post_status, 'public')
+  assert.equal(reportedPost.post_hide_at, null)
+  const scheduledAt = Date.now() + 86_400_000
+  await DB.prepare('UPDATE posts SET hide_at = ? WHERE id = ?').bind(scheduledAt, id).run()
+  const scheduledContent = await (await call('admin?kind=member&state=report_scheduled', { cookie: staff })).json()
+  assert.equal(scheduledContent.posts.find(post => post.id === id).status, 'public')
+  const scheduledReports = await (await call('admin?reportState=report_scheduled', { cookie: staff })).json()
+  assert.equal(scheduledReports.reports.find(report => report.post_id === id).post_status, 'public')
+  const reviewedReports = await (await call('admin?reportHandling=reviewed', { cookie: staff })).json()
+  assert.equal(reviewedReports.reports.find(report => report.post_id === id).active, 0)
+  const expiredAt = Date.now() - 60_000
+  await DB.prepare('UPDATE posts SET hide_at = ? WHERE id = ?').bind(expiredAt, id).run()
+  const expiredAdmin = await call('admin', { cookie: staff })
+  const expiredReport = (await expiredAdmin.json()).reports.find(report => report.post_id === id)
+  assert.equal(expiredReport.post_status, 'report_hidden')
+  assert.equal(expiredReport.post_hide_at, expiredAt)
+  assert.equal((await call(`posts/${id}`)).status, 404)
+  await worker.scheduled({ cron: '* * * * *', scheduledTime: new Date() })
+  assert.deepEqual(await DB.prepare('SELECT status, hidden_reason FROM posts WHERE id = ?').bind(id).first(),
+    { status: 'hidden', hidden_reason: 'report_timeout' })
+  const reportHiddenContent = await (await call('admin?kind=member&state=report_hidden', { cookie: staff })).json()
+  assert.equal(reportHiddenContent.posts.find(post => post.id === id).status, 'report_hidden')
+  const reportHiddenReports = await (await call('admin?reportState=report_hidden', { cookie: staff })).json()
+  const hiddenReport = reportHiddenReports.reports.find(report => report.post_id === id)
+  assert.equal(hiddenReport.post_status, 'report_hidden')
+  assert.equal(hiddenReport.active, 0)
+  await worker.scheduled({ cron: '* * * * *', scheduledTime: new Date() })
+  assert.equal(await DB.prepare("SELECT COUNT(*) AS count FROM audit WHERE action = 'report_auto_hide' AND target = ?")
+    .bind(id).first('count'), 1)
+  await DB.prepare('UPDATE reports SET active = 1, resolution = NULL, resolved_at = NULL WHERE id = ?').bind(reportedPost.id).run()
+  const awaitingReview = await (await call('admin?reportHandling=needs_review', { cookie: staff })).json()
+  assert.equal(awaitingReview.reports.find(report => report.id === reportedPost.id).active, 1)
+  assert.equal((await call('admin', {
+    method: 'POST', cookie: staff, body: { action: 'dismiss', id: reportedPost.id },
+  })).status, 200)
+  const rejectedReport = await DB.prepare('SELECT active, resolution FROM reports WHERE id = ?').bind(reportedPost.id).first()
+  assert.deepEqual(rejectedReport, { active: 0, resolution: 'rejected' })
+  const rejectedFilter = await (await call('admin?reportHandling=rejected', { cookie: staff })).json()
+  assert.equal(rejectedFilter.reports.find(report => report.id === reportedPost.id).resolution, 'rejected')
+  assert.deepEqual(await DB.prepare('SELECT status, hidden_reason, hide_at FROM posts WHERE id = ?').bind(id).first(),
+    { status: 'public', hidden_reason: null, hide_at: null })
+  await DB.prepare('UPDATE reports SET active = 1, resolution = NULL, resolved_at = NULL WHERE id = ?').bind(reportedPost.id).run()
+  await DB.prepare("UPDATE posts SET status = 'public', hidden_reason = NULL, hide_at = ?, moderation_reason = '著作権侵害の通報' WHERE id = ?")
+    .bind(expiredAt, id).run()
+  assert.equal((await call('admin', {
+    method: 'POST', cookie: staff, body: { action: 'hide_report', id: reportedPost.id },
+  })).status, 200)
+  const acceptedReport = await DB.prepare('SELECT active, resolution FROM reports WHERE id = ?').bind(reportedPost.id).first()
+  assert.deepEqual(acceptedReport, { active: 0, resolution: 'accepted' })
+  const acceptedFilter = await (await call('admin?reportHandling=accepted', { cookie: staff })).json()
+  assert.equal(acceptedFilter.reports.find(report => report.id === reportedPost.id).resolution, 'accepted')
+  assert.deepEqual(await DB.prepare('SELECT status, hidden_reason FROM posts WHERE id = ?').bind(id).first(),
+    { status: 'hidden', hidden_reason: 'admin' })
+  const manuallyResolvedReport = await (await call('admin?reportState=hidden', { cookie: staff })).json()
+  assert.equal(manuallyResolvedReport.reports.find(report => report.id === reportedPost.id).post_status, 'hidden')
   assert.equal((await call('admin', {
     method: 'POST', cookie: staff, body: { action: 'hide', id },
   })).status, 200)
   assert.equal((await call(`posts/${id}`)).status, 404)
+  assert.deepEqual(await DB.prepare('SELECT status, hidden_reason FROM posts WHERE id = ?').bind(id).first(),
+    { status: 'hidden', hidden_reason: 'admin' })
+  const manuallyHiddenContent = await (await call('admin?kind=member&state=hidden', { cookie: staff })).json()
+  assert.equal(manuallyHiddenContent.posts.find(post => post.id === id).status, 'hidden')
 
   await t.test('Google creates and signs into verified users and rejects unverified addresses and email-only linkage', async () => {
     async function callback(profile) {
