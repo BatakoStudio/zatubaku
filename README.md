@@ -32,6 +32,7 @@ DBスキーマは `worker/schema.ts`、マイグレーションは `db/migration
 | コマンド | 対象 |
 | --- | --- |
 | `npm run db:seed` | ローカルの認証器マスターと初期の雑学データ |
+| `npm run db:seed:development-submissions` | ローカル専用の通報・権利侵害申出・お問い合わせサンプル（メール送信なし） |
 | `npm run db:seed:remote` | リモートの認証器マスターと初期の雑学データ |
 | `npm run db:seed:passkey-authenticators` | ローカルの認証器マスターのみ |
 | `npm run db:seed:passkey-authenticators:remote` | リモートの認証器マスターのみ |
