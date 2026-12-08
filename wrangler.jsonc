@@ -25,5 +25,27 @@
     { "name": "zatubaku-article-generation", "binding": "ARTICLE_GENERATION", "class_name": "ArticleGenerationWorkflow" },
     { "name": "zatubaku-article-review", "binding": "ARTICLE_REVIEW", "class_name": "ArticleReviewWorkflow" }
   ],
-  "triggers": { "crons": ["* * * * *"] }
+  "triggers": { "crons": ["* * * * *"] },
+  "env": {
+    "staging": {
+      "name": "zatubaku-staging",
+      "d1_databases": [{
+        "binding": "DB",
+        "database_name": "zatubaku-staging",
+        "migrations_dir": "db/migrations"
+      }],
+      "ai": {
+        "binding": "AI",
+        "remote": true
+      },
+      "ratelimits": [
+        { "name": "READ_LIMIT", "namespace_id": "2001", "simple": { "limit": 90, "period": 60 } },
+        { "name": "WRITE_LIMIT", "namespace_id": "2002", "simple": { "limit": 20, "period": 60 } }
+      ],
+      "workflows": [
+        { "name": "zatubaku-staging-article-generation", "binding": "ARTICLE_GENERATION", "class_name": "ArticleGenerationWorkflow" },
+        { "name": "zatubaku-staging-article-review", "binding": "ARTICLE_REVIEW", "class_name": "ArticleReviewWorkflow" }
+      ]
+    }
+  }
 }
