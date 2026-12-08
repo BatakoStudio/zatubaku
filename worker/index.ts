@@ -572,8 +572,10 @@ app.post('/api/posts/:id/report', async c => {
   }
   const { reason, token } = await input(c, z.object({ reason: z.enum(Object.keys(reportReasons)), token: z.string().max(2048) }))
   await verifyTurnstile(c, token, 'report')
-  await db(c).insert(reports).values({ id: crypto.randomUUID(), userId: user.id,
+  const id = crypto.randomUUID()
+  await db(c).insert(reports).values({ id, userId: user.id,
     postId: parse(idSchema, c.req.param('id')), reason, createdAt: Date.now() })
+  await notifySubmission(c.env, id, 'report')
   return c.json({ ok: true }, 201)
 })
 

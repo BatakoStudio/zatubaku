@@ -46,12 +46,12 @@ export async function acceptInquiry(env: Bindings, data: {
   }
 }
 
-type SubmissionKind = 'inquiry' | 'rights_claim'
+type SubmissionKind = 'inquiry' | 'rights_claim' | 'report'
 
 function notificationSource(kind: SubmissionKind) {
-  return kind === 'inquiry'
-    ? { table: 'inquiries', label: 'お問い合わせ', pending: 'completed_at IS NULL' }
-    : { table: 'rights_claims', label: '権利侵害の申出', pending: '1 = 1' }
+  if (kind === 'inquiry') return { table: 'inquiries', label: 'お問い合わせ', pending: 'completed_at IS NULL' }
+  if (kind === 'report') return { table: 'reports', label: '通報', pending: 'active = 1' }
+  return { table: 'rights_claims', label: '権利侵害の申出', pending: '1 = 1' }
 }
 
 export async function notifySubmission(env: Bindings, id: string, kind: SubmissionKind) {
@@ -80,7 +80,7 @@ export async function notifySubmission(env: Bindings, id: string, kind: Submissi
 export async function maintainInquiries(env: Bindings) {
   const now = Date.now()
   await env.DB.prepare('DELETE FROM inquiry_sends WHERE created_at <= ?').bind(now - hour).run()
-  for (const kind of ['inquiry', 'rights_claim'] as const) {
+  for (const kind of ['inquiry', 'rights_claim', 'report'] as const) {
     const source = notificationSource(kind)
     const pending = await env.DB.prepare(`
       SELECT id FROM ${source.table} WHERE notified_at IS NULL AND ${source.pending}

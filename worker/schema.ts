@@ -129,6 +129,9 @@ export const reports = sqliteTable('reports', {
   reason: text('reason').notNull(),
   active: integer('active', { mode: 'boolean' }).notNull().default(true),
   createdAt: integer('created_at').notNull(),
+  notifiedAt: integer('notified_at'),
+  notificationAttempts: integer('notification_attempts').notNull().default(0),
+  notificationClaimedAt: integer('notification_claimed_at'),
 }, t => [
   uniqueIndex('reports_once').on(t.userId, t.postId),
   index('reports_post_active').on(t.postId, t.active),

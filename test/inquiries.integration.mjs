@@ -42,7 +42,8 @@ test('inquiry intake, management, limits and notification retries', async t => {
     const request = new Request(input, options)
     if (url === 'https://challenges.cloudflare.com/turnstile/v0/siteverify') {
       const token = new URLSearchParams(await request.text()).get('response')
-      return Response.json({ success: tokens.delete(token), hostname: 'localhost', action: token?.startsWith('rights-') ? 'rights' : 'contact' })
+      const action = token?.startsWith('rights-') ? 'rights' : token?.startsWith('report-') ? 'report' : 'contact'
+      return Response.json({ success: tokens.delete(token), hostname: 'localhost', action })
     }
     if (url === 'https://api.resend.com/emails') {
       sent.push({ message: await request.json(), key: request.headers.get('idempotency-key') })
@@ -165,4 +166,36 @@ test('inquiry intake, management, limits and notification retries', async t => {
   assert.equal((await call('admin', 'POST', { action: 'close_claim', id: claim.id }, staff)).status, 200)
   assert.equal(await DB.prepare('SELECT id FROM rights_claims WHERE id = ?').bind(claim.id).first(), null)
 
+  const reportPostId = crypto.randomUUID()
+  await DB.prepare(`
+    INSERT INTO posts (id, kind, status, title, body, category, tags, source, fingerprint, created_at, updated_at)
+    VALUES (?, 'official', 'public', '通報通知テスト', '通報通知テスト本文', '科学', '[]', 'https://example.invalid', ?, ?, ?)
+  `).bind(reportPostId, reportPostId, Date.now(), Date.now()).run()
+  const reportToken = 'report-' + crypto.randomUUID()
+  tokens.add(reportToken)
+  mailFails = true
+  const noticesBeforeReport = sent.length
+  assert.equal((await call(`posts/${reportPostId}/report`, 'POST', {
+    reason: 'copyright', token: reportToken,
+  }, member, '192.0.2.77')).status, 201)
+  assert.equal(sent.length, noticesBeforeReport + 1)
+  assert.match(sent.at(-1).message.subject, /通報/)
+  assert.ok(!sent.at(-1).message.text.includes('member@example.invalid'))
+  let report = await DB.prepare('SELECT * FROM reports WHERE post_id = ?').bind(reportPostId).first()
+  const reportId = report.id
+  assert.equal(report.notification_attempts, 1)
+  assert.equal(report.notified_at, null)
+  assert.equal(sent.at(-1).key, 'report/' + reportId)
+  await DB.prepare('UPDATE reports SET notification_claimed_at = ? WHERE id = ?')
+    .bind(Date.now() - 1_000_000, reportId).run()
+  mailFails = false
+  await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: new Date() })
+  report = await DB.prepare('SELECT notified_at, notification_attempts FROM reports WHERE id = ?')
+    .bind(reportId).first()
+  assert.ok(report.notified_at)
+  assert.equal(report.notification_attempts, 2)
+  assert.equal(sent.at(-1).key, 'report/' + reportId)
+  const noticesAfterReport = sent.length
+  await worker.scheduled({ cron: '*/15 * * * *', scheduledTime: new Date() })
+  assert.equal(sent.length, noticesAfterReport)
 })
