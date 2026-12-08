@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowLeft, ArrowUpRight, ChevronRight, Cloud, ExternalLink, Fingerprint, Flag, Ghost, History, Mail, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
-import { api, auth, type Config, type Viewer } from './client'
+import { api, ApiError, auth, type Config, type ModerationMatch, type Viewer } from './client'
 import { categories, limits, reportReasons, type Card, type OwnPost, type Post } from './content'
 import { AiBadge, BakuProfile, BiteIcon, Category, CloudShape, Modal, ReleasedCloud, Turnstile } from './ui'
 
@@ -14,16 +14,59 @@ function completeHttpsUrl(value: string) {
   return `https://${trimmed}`
 }
 
+function tagOffsets(value: string) {
+  const offsets: { start: number; end: number }[] = []
+  let cursor = 0
+  for (const tag of value.split(/[,、]/u)) {
+    const trimmed = tag.trim()
+    if (trimmed) {
+      const start = cursor + tag.indexOf(trimmed)
+      offsets.push({ start, end: start + trimmed.length })
+    }
+    cursor += tag.length + 1
+  }
+  return offsets
+}
+
+function focusPostField(
+  match: ModerationMatch,
+  title: HTMLInputElement | null,
+  body: HTMLTextAreaElement | null,
+  tags: HTMLInputElement | null,
+) {
+  const field = match.field === 'title' ? title : match.field === 'body' ? body : tags
+  if (!field) return
+  let start = match.start
+  let end = match.end
+  if (match.field === 'tags' && match.tagIndex !== undefined) {
+    const offset = tagOffsets(tags?.value ?? '')[match.tagIndex]
+    if (offset && start !== undefined && end !== undefined) {
+      start += offset.start
+      end += offset.start
+    } else {
+      start = undefined
+      end = undefined
+    }
+  } else if (start !== undefined && end !== undefined) {
+    const trimOffset = field.value.length - field.value.trimStart().length
+    start += trimOffset
+    end += trimOffset
+  }
+  field.focus()
+  if (start !== undefined && end !== undefined) field.setSelectionRange(start, end)
+}
+
 function useAction() {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
+  function clear() { setMessage('') }
   async function run(action: () => Promise<unknown>, success = '') {
     setBusy(true)
     setMessage('')
     try { await action(); setMessage(success) } catch (error) { setMessage((error as Error).message) }
     finally { setBusy(false) }
   }
-  return { busy, message, run }
+  return { busy, message, run, clear }
 }
 
 function requireSuccess(result: { error?: unknown }, message: string) {
@@ -456,8 +499,12 @@ export function PostsPanel() {
   const [edit, setEdit] = useState<OwnPost | 'new' | null>(null)
   const [next, setNext] = useState<number | null>(null)
   const [deleting, setDeleting] = useState<OwnPost | null>(null)
+  const [moderationMatches, setModerationMatches] = useState<ModerationMatch[]>([])
   const action = useAction()
   const request = useRef<{ data: string; id: string } | null>(null)
+  const titleRef = useRef<HTMLInputElement>(null)
+  const bodyRef = useRef<HTMLTextAreaElement>(null)
+  const tagsRef = useRef<HTMLInputElement>(null)
   async function load(offset = 0) {
     const result = await api<{ items: OwnPost[]; next: number | null }>(`mine?offset=${offset}`)
     setPosts(previous => offset ? [...previous, ...result.items] : result.items)
@@ -467,8 +514,15 @@ export function PostsPanel() {
   const current = edit === 'new' ? null : edit
   const values = current?.review && current.review.state !== 'approved' ? current.review.payload : current
 
+  useEffect(() => {
+    if (moderationMatches[0]) {
+      focusPostField(moderationMatches[0], titleRef.current, bodyRef.current, tagsRef.current)
+    }
+  }, [moderationMatches])
+
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    setModerationMatches([])
     const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null
     const publishing = submitter?.value === 'public'
     const form = event.currentTarget
@@ -488,7 +542,14 @@ export function PostsPanel() {
     if (request.current?.data !== serialized) request.current = { data: serialized, id: crypto.randomUUID() }
     const requestId = request.current.id
     void action.run(async () => {
-      await api(current ? `mine/${current.id}` : 'mine', current ? 'PUT' : 'POST', { ...payload, requestId })
+      try {
+        await api(current ? `mine/${current.id}` : 'mine', current ? 'PUT' : 'POST', { ...payload, requestId })
+      } catch (error) {
+        if (error instanceof ApiError && error.code === 'POST_TEXT_MODERATION') {
+          setModerationMatches(error.matches)
+        }
+        throw error
+      }
       request.current = null
       setEdit(null)
       await load()
@@ -498,7 +559,11 @@ export function PostsPanel() {
   return <section className="posts-page">
     <div className="posts-heading">
       <PageHeading icon={<Plus size={25} />} title="振る舞った雑学">短くて分かりやすい、身近な雑学を投稿できます。</PageHeading>
-      {!edit && <button className="button primary" onClick={() => setEdit('new')}><Plus size={18} aria-hidden />新しい雑学</button>}
+      {!edit && <button className="button primary" onClick={() => {
+        setModerationMatches([])
+        action.clear()
+        setEdit('new')
+      }}><Plus size={18} aria-hidden />新しい雑学</button>}
     </div>
     <Notice text={action.message} />
     {edit ? <form className="panel form post-editor" key={current?.id ?? 'new'} noValidate onSubmit={save}>
@@ -506,16 +571,46 @@ export function PostsPanel() {
       {current?.status === 'public' && <p className="post-editor-note fine">
         公開中の内容は審査が終わるまで表示されます。提出した更新内容は合格後に反映されます。
       </p>}
-      <label>タイトル<input name="title" required maxLength={limits.title} defaultValue={values?.title} /></label>
-      <label>本文（公開時に必須）<textarea name="body" rows={7} maxLength={limits.body} defaultValue={values?.body} /></label>
+      <label>タイトル<input ref={titleRef} name="title" required maxLength={limits.title} defaultValue={values?.title}
+        aria-invalid={moderationMatches.some(match => match.field === 'title') || undefined}
+        aria-describedby={moderationMatches.some(match => match.field === 'title') ? 'post-moderation-feedback' : undefined}
+        onChange={() => { setModerationMatches([]); action.clear() }} /></label>
+      <label>本文（公開時に必須）<textarea ref={bodyRef} name="body" rows={7} maxLength={limits.body} defaultValue={values?.body}
+        aria-invalid={moderationMatches.some(match => match.field === 'body') || undefined}
+        aria-describedby={moderationMatches.some(match => match.field === 'body') ? 'post-moderation-feedback' : undefined}
+        onChange={() => { setModerationMatches([]); action.clear() }} /></label>
       <label>カテゴリ<select name="category" defaultValue={values?.category}>{categories.map(item => <option key={item}>{item}</option>)}</select></label>
-      <label>タグ（読点またはカンマで区切る。5個まで）<input name="tags" defaultValue={values?.tags.join('、')} maxLength={104} /></label>
+      <label>タグ（読点またはカンマで区切る。5個まで）<input ref={tagsRef} name="tags" defaultValue={values?.tags.join('、')} maxLength={104}
+        aria-invalid={moderationMatches.some(match => match.field === 'tags') || undefined}
+        aria-describedby={moderationMatches.some(match => match.field === 'tags') ? 'post-moderation-feedback' : undefined}
+        onChange={() => { setModerationMatches([]); action.clear() }} /></label>
       <label>情報源（公開時に必須）<input name="source" type="url" placeholder="example.com" maxLength={400} defaultValue={values?.source}
         onBlur={event => { event.currentTarget.value = completeHttpsUrl(event.currentTarget.value) }} /></label>
+      {moderationMatches.length > 0 && <div id="post-moderation-feedback" className="moderation-feedback" role="alert">
+        <p>該当箇所をすべて見直してください。</p>
+        <ul>{moderationMatches.map((match, index) => {
+          const fieldKey = `${match.field}:${match.tagIndex ?? ''}`
+          const occurrence = moderationMatches.slice(0, index + 1)
+            .filter(item => `${item.field}:${item.tagIndex ?? ''}` === fieldKey).length
+          const label = match.field === 'title' ? 'タイトル'
+            : match.field === 'body' ? '本文'
+              : match.tagIndex === undefined ? 'タグ' : `タグ ${match.tagIndex + 1}`
+          return <li key={`${match.field}-${match.tagIndex ?? ''}-${match.start ?? ''}-${index}`}>
+            <button type="button" className="moderation-location-link" onClick={() =>
+              focusPostField(match, titleRef.current, bodyRef.current, tagsRef.current)}>
+              {label}の{occurrence}箇所目へ移動
+            </button>
+          </li>
+        })}</ul>
+      </div>}
       <div className="detail-actions">
         <button className="button primary" value="public" disabled={action.busy}>審査に提出する</button>
         {current?.status !== 'public' && <button className="button secondary" value="draft" disabled={action.busy}>下書き保存</button>}
-        <button type="button" className="button control" onClick={() => setEdit(null)}>キャンセル</button>
+        <button type="button" className="button control" onClick={() => {
+          setModerationMatches([])
+          action.clear()
+          setEdit(null)
+        }}>キャンセル</button>
       </div>
     </form> : <>
       {!action.busy && !posts.length && <div className="blank panel">まだ投稿がありません。</div>}
@@ -577,7 +672,11 @@ export function PostsPanel() {
             {!moderated && post.hideAt ? ` · 非公開予定 ${new Date(post.hideAt).toLocaleString('ja-JP')}` : ''}</p>}
           <div className="detail-actions">
             {post.status === 'public' && !moderated && <a className="button secondary" href={`#post/${post.id}`}>公開ページを見る</a>}
-            <button className="button secondary" disabled={moderated || post.hideAt !== null} onClick={() => setEdit(post)}>編集</button>
+            <button className="button secondary" disabled={moderated || post.hideAt !== null} onClick={() => {
+              setModerationMatches([])
+              action.clear()
+              setEdit(post)
+            }}>編集</button>
             <button className="button control" onClick={() => setDeleting(post)}><Trash2 size={16} />削除</button>
           </div>
         </li>

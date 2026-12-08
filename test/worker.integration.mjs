@@ -154,13 +154,14 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   const reader = await createLocalUser(DB, secret, 'reader-fixture')
   const staff = await createLocalUser(DB, secret, 'staff-fixture')
 
-  async function call(path, { method = 'GET', body, cookie, ip, userAgent, cfRay, requestOrigin = origin } = {}) {
+  async function call(path, { method = 'GET', body, cookie, ip, userAgent, cfRay, requestOrigin = origin, acceptLanguage } = {}) {
     const headers = new Headers()
     if (method !== 'GET') headers.set('Origin', requestOrigin)
     if (cookie) headers.set('Cookie', cookie)
     if (ip) headers.set('CF-Connecting-IP', ip)
     if (userAgent) headers.set('User-Agent', userAgent)
     if (cfRay) headers.set('CF-Ray', cfRay)
+    if (acceptLanguage) headers.set('Accept-Language', acceptLanguage)
     if (body !== undefined) headers.set('Content-Type', 'application/json')
     return worker.fetch(origin + '/api/' + path, {
       method, headers, redirect: 'manual', body: body === undefined ? undefined : JSON.stringify(body),
@@ -178,6 +179,86 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     title: '結合テストの雑学', body: '公開状態を通しで確認するための雑学です。', category: '科学',
     source: 'https://example.invalid/source', tags: [], status: 'draft',
   }
+  const postsBeforeFilter = await DB.prepare('SELECT count(*) AS n FROM posts WHERE author_id = ?')
+    .bind('writer-fixture').first('n')
+  const reviewsBeforeFilter = await DB.prepare("SELECT count(*) AS n FROM ai_reviews WHERE kind = 'member'")
+    .first('n')
+  const blockedJapanese = await call('mine', {
+    method: 'POST', cookie: writer,
+    body: { ...draft, title: '不適切な投稿', body: '死ね', status: 'public' },
+  })
+  assert.equal(blockedJapanese.status, 400)
+  assert.deepEqual(await blockedJapanese.json(), {
+    error: '不適切な表現が含まれています。投稿内容を見直してください。',
+    code: 'POST_TEXT_MODERATION',
+    matches: [{ field: 'body', start: 0, end: 2 }],
+  })
+  const repeatedBody = '死ね'.repeat(9)
+  const blockedRepeated = await call('mine', {
+    method: 'POST', cookie: writer,
+    body: { ...draft, body: repeatedBody, status: 'public' },
+  })
+  assert.equal(blockedRepeated.status, 400)
+  assert.deepEqual((await blockedRepeated.json()).matches, Array.from({ length: 9 }, (_, index) => ({
+    field: 'body', start: index * 2, end: index * 2 + 2,
+  })))
+  const romanizedBody = '山田shine死ねeeeeeeeeee'
+  const blockedRomanized = await call('mine', {
+    method: 'POST', cookie: writer,
+    body: { ...draft, body: romanizedBody, status: 'public' },
+  })
+  assert.equal(blockedRomanized.status, 400)
+  assert.deepEqual((await blockedRomanized.json()).matches[0], {
+    field: 'body', start: 2, end: 7,
+  })
+  const blockedEnglish = await call('mine', {
+    method: 'POST', cookie: writer,
+    body: { ...draft, title: 'Inappropriate post', body: 'KYS', status: 'public' },
+    acceptLanguage: 'en-US,en;q=0.9',
+  })
+  assert.equal(blockedEnglish.status, 400)
+  assert.deepEqual(await blockedEnglish.json(), {
+    error: 'The post contains inappropriate wording. Please revise the content.',
+    code: 'POST_TEXT_MODERATION',
+    matches: [{ field: 'body', start: 0, end: 3 }],
+  })
+  const blockedTitle = await call('mine', {
+    method: 'POST', cookie: writer,
+    body: { ...draft, title: 'shine', status: 'public' },
+  })
+  assert.deepEqual(await blockedTitle.json(), {
+    error: '不適切な表現が含まれています。投稿内容を見直してください。',
+    code: 'POST_TEXT_MODERATION',
+    matches: [{ field: 'title', start: 0, end: 5 }],
+  })
+  const blockedTag = await call('mine', {
+    method: 'POST', cookie: writer,
+    body: { ...draft, tags: ['通常', 'KYS'], status: 'public' },
+  })
+  assert.deepEqual(await blockedTag.json(), {
+    error: '不適切な表現が含まれています。投稿内容を見直してください。',
+    code: 'POST_TEXT_MODERATION',
+    matches: [{ field: 'tags', tagIndex: 1, start: 0, end: 3 }],
+  })
+  assert.equal(await DB.prepare('SELECT count(*) AS n FROM posts WHERE author_id = ?')
+    .bind('writer-fixture').first('n'), postsBeforeFilter)
+  assert.equal(await DB.prepare("SELECT count(*) AS n FROM ai_reviews WHERE kind = 'member'")
+    .first('n'), reviewsBeforeFilter)
+  const roundTripText = 'ＡＢＣ\u200Bは無害です。'
+  const roundTripRequestId = crypto.randomUUID()
+  const normalizedOnly = await call('mine', {
+    method: 'POST', cookie: writer,
+    body: { ...draft, title: '正規化検査', body: roundTripText, requestId: roundTripRequestId },
+  })
+  assert.equal(normalizedOnly.status, 201)
+  const normalizedOnlyId = (await normalizedOnly.json()).id
+  assert.equal(await DB.prepare('SELECT body FROM posts WHERE id = ?').bind(normalizedOnlyId).first('body'), roundTripText)
+  const blockedIdempotentCreate = await call('mine', {
+    method: 'POST', cookie: writer,
+    body: { ...draft, title: '正規化検査', body: '死ね', requestId: roundTripRequestId },
+  })
+  assert.equal(blockedIdempotentCreate.status, 400)
+  await call(`mine/${normalizedOnlyId}`, { method: 'DELETE', cookie: writer })
   assert.equal((await call('mine', { method: 'POST', body: draft })).status, 401)
   assert.equal((await call('mine', {
     method: 'POST', cookie: writer, body: draft, requestOrigin: 'https://example.invalid',
@@ -197,6 +278,17 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   })
   assert.equal(created.status, 201)
   const { id } = await created.json()
+  const blockedEdit = await call(`mine/${id}`, {
+    method: 'PUT', cookie: writer,
+    body: { ...draft, body: '56す', status: 'public', requestId: crypto.randomUUID() },
+  })
+  assert.equal(blockedEdit.status, 400)
+  assert.deepEqual(await blockedEdit.json(), {
+    error: '不適切な表現が含まれています。投稿内容を見直してください。',
+    code: 'POST_TEXT_MODERATION',
+    matches: [{ field: 'body', start: 0, end: 3 }],
+  })
+  assert.equal(await DB.prepare('SELECT body FROM posts WHERE id = ?').bind(id).first('body'), draft.body)
   const createdRecord = await DB.prepare(
     "SELECT user_id, email, ip_address, connection_port, occurred_at, user_agent, cf_ray, action, post_id FROM disclosure_records WHERE post_id = ? AND action = 'post_created'",
   ).bind(id).first()
@@ -221,6 +313,15 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     method: 'PUT', cookie: writer, body: { ...draft, status: 'public' },
     ip: '2001:db8::41', userAgent: 'post-edit-agent', cfRay: 'post-edit-ray-NRT',
   })).status, 200)
+  const reviewRequestId = await DB.prepare(
+    "SELECT id FROM ai_reviews WHERE post_id = ? AND state = 'queued'",
+  ).bind(id).first('id')
+  const idempotentBlockedEdit = await call(`mine/${id}`, {
+    method: 'PUT', cookie: writer,
+    body: { ...draft, body: '殺◯', status: 'public', requestId: reviewRequestId },
+  })
+  assert.equal(idempotentBlockedEdit.status, 400)
+  assert.equal(await DB.prepare('SELECT body FROM posts WHERE id = ?').bind(id).first('body'), draft.body)
   const editedRecord = await DB.prepare(
     "SELECT ip_address, user_agent, cf_ray, action, post_id FROM disclosure_records WHERE post_id = ? AND action = 'post_edited'",
   ).bind(id).first()

@@ -16,6 +16,7 @@ import { mailEnabled, sendMail } from './mail'
 import { cleanRegistration, registrationCookie, registrationGrant, registrationMailLimit, releaseRegistration, sendRegistrationCode, verifyRegistrationCode, type EmailPurpose } from './registration'
 import { fingerprint } from './fingerprint'
 import { deletablePost, disclosureForPost, disclosureForUser, editablePost } from './disclosure'
+import { findProhibitedPostText, type ModerationMatch } from './moderation-filter'
 import { eats, posts, profiles, reports, rightsClaims } from './schema'
 
 type Identity = NonNullable<Awaited<ReturnType<NonNullable<ReturnType<typeof createAuth>>['api']['getSession']>>>['user']
@@ -25,6 +26,14 @@ const app = new Hono<App>()
 const idSchema = z.uuid()
 const originError = () => new HTTPException(403, { message: '操作元を確認できませんでした。' })
 const unavailable = () => new HTTPException(404, { message: '雑学が見つかりません。' })
+
+class PostTextModerationException extends HTTPException {
+  readonly code = 'POST_TEXT_MODERATION'
+
+  constructor(message: string, readonly matches: ModerationMatch[]) {
+    super(400, { message })
+  }
+}
 
 const httpsSource = z.url({ protocol: /^https$/ }).max(400).refine(value => {
   const url = new URL(value)
@@ -41,6 +50,21 @@ const postInput = z.object({
 }).refine(data => data.status === 'draft' || data.body.length > 0)
   .refine(data => data.status === 'draft' && !data.source || httpsSource.safeParse(data.source).success,
   '公開する雑学には HTTPS の情報源が必要です。')
+
+function validatePostText(c: RequestContext, data: z.output<typeof postInput>) {
+  const matches = findProhibitedPostText(data)
+  if (!matches.length) return
+  const language = c.req.header('Accept-Language')?.split(',').map((item, index) => {
+    const [tag, ...parameters] = item.trim().toLowerCase().split(';')
+    const quality = parameters.find(parameter => parameter.trim().startsWith('q='))?.trim().slice(2)
+    return { tag, quality: quality === undefined ? 1 : Number.parseFloat(quality), index }
+  }).filter(item => item.tag === 'en' || item.tag?.startsWith('en-') || item.tag === 'ja' || item.tag?.startsWith('ja-'))
+    .sort((a, b) => b.quality - a.quality || a.index - b.index)[0]?.tag
+  const message = language === 'en' || language?.startsWith('en-')
+    ? 'The post contains inappropriate wording. Please revise the content.'
+    : '不適切な表現が含まれています。投稿内容を見直してください。'
+  throw new PostTextModerationException(message, matches)
+}
 
 function db(c: RequestContext) {
   return drizzle(c.env.DB)
@@ -114,6 +138,9 @@ app.use('/api/*', async (c, next) => {
   await next()
 })
 app.onError((error, c) => {
+  if (error instanceof PostTextModerationException) {
+    return c.json({ error: error.message, code: error.code, matches: error.matches }, 400)
+  }
   if (error instanceof HTTPException) return c.json({ error: error.message }, error.status)
   let cause: Error = error
   while (cause.cause instanceof Error && cause.cause !== cause) cause = cause.cause
@@ -433,6 +460,7 @@ app.post('/api/mine', async c => {
   const user = await identity(c, true)
   if (!(await enabled(c.env, 'member_posts'))) throw originError()
   const data = await input(c, postInput, '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。')
+  validatePostText(c, data)
   const now = Date.now()
   const id = data.requestId ?? crypto.randomUUID()
   if (data.requestId) {
@@ -459,6 +487,7 @@ app.put('/api/mine/:id', async c => {
   if (!(await enabled(c.env, 'member_posts'))) throw originError()
   const id = parse(idSchema, c.req.param('id'))
   const data = await input(c, postInput, '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。')
+  validatePostText(c, data)
   const now = Date.now()
   const disclosure = disclosureForPost(c.env.DB, c.req.raw, 'post_edited', user.id, id, now)
   if (data.status === 'public') {

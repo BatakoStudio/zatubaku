@@ -19,6 +19,50 @@ export interface Config {
   turnstile: string
 }
 
+export type ModerationMatch = {
+  field: 'title' | 'body' | 'tags'
+  tagIndex?: number
+  start?: number
+  end?: number
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly code?: string,
+    readonly matches: ModerationMatch[] = [],
+  ) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+function parseModerationMatches(value: unknown): ModerationMatch[] {
+  if (!Array.isArray(value)) return []
+  const isNonNegativeInteger = (item: unknown): item is number =>
+    typeof item === 'number' && Number.isInteger(item) && item >= 0
+  return value.flatMap((item: unknown) => {
+    if (!item || typeof item !== 'object') return []
+    const match = item as Record<string, unknown>
+    const field = match.field
+    if (field !== 'title' && field !== 'body' && field !== 'tags') return []
+    const tagIndex = match.tagIndex
+    const start = match.start
+    const end = match.end
+    if ((start === undefined) !== (end === undefined)) return []
+    if (tagIndex !== undefined && !isNonNegativeInteger(tagIndex)) return []
+    if (start !== undefined && !isNonNegativeInteger(start)) return []
+    if (end !== undefined && !isNonNegativeInteger(end)) return []
+    if (start !== undefined && end !== undefined && end < start) return []
+    const parsed: ModerationMatch = {
+      field,
+      ...(tagIndex === undefined ? {} : { tagIndex }),
+      ...(start === undefined || end === undefined ? {} : { start, end }),
+    }
+    return [parsed]
+  }).slice(0, 50)
+}
+
 export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const response = await fetch('/api/' + path, {
     method,
@@ -26,8 +70,13 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!response.ok) {
-    const detail = await response.json().catch(() => null) as { error?: string } | null
-    throw new Error(detail?.error ?? '通信に失敗しました。')
+    const detail = await response.json().catch(() => null) as { error?: unknown; code?: unknown; matches?: unknown } | null
+    const code = typeof detail?.code === 'string' ? detail.code : undefined
+    throw new ApiError(
+      typeof detail?.error === 'string' ? detail.error : '通信に失敗しました。',
+      code,
+      code === 'POST_TEXT_MODERATION' ? parseModerationMatches(detail?.matches) : [],
+    )
   }
   return response.json() as Promise<T>
 }
