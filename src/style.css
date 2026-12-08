@@ -286,6 +286,31 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 .auth-enrollment > p:not(.fine), .auth-form { text-align: start; }
 .auth-form { min-width: 0; }
 .auth-form :is(input:not([type=checkbox]), select) { min-height: 48px; }
+.code-entry { gap: 9px !important; }
+.code-entry-slots {
+  position: relative; display: block; width: min(100%, 410px); margin-inline: auto;
+}
+.code-entry-display {
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: clamp(6px, 2vw, 10px);
+}
+.code-entry-slot {
+  display: grid; min-width: 0; height: 58px; place-items: center;
+  border: 1px solid var(--frame); border-radius: 13px;
+  background: linear-gradient(180deg, var(--surface), var(--background));
+  color: var(--ink); font-size: 1.4rem; font-weight: 760; font-variant-numeric: tabular-nums;
+  transition: border-color .16s ease, box-shadow .16s ease, background .16s ease;
+}
+.code-entry-slot.is-filled { border-color: color-mix(in srgb, var(--accent) 42%, var(--frame)); }
+.code-entry-slot.is-current { border-color: var(--accent); background: var(--soft); }
+.code-entry-slots:has(.code-entry-control:focus-visible) .code-entry-slot.is-current {
+  outline: 3px solid color-mix(in srgb, var(--accent) 28%, transparent); outline-offset: 2px;
+}
+.auth-form .code-entry-slots .code-entry-control {
+  position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; min-height: 0;
+  margin: 0; padding: 0; border: 0; border-radius: 13px; background: transparent;
+  color: transparent; caret-color: transparent; opacity: 0; cursor: text;
+}
 .auth-enrollment .turnstile-widget { justify-self: center; }
 .auth-enrollment .turnstile-widget + p:empty { display: none; }
 .auth-enrollment .auth-alternate { font-size: .85rem; }

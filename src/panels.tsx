@@ -234,6 +234,7 @@ export function RegistrationPanel({ config, refreshMe, recovery = false }: {
   const [resendAt, setResendAt] = useState(0)
   const [token, setToken] = useState('')
   const [challenge, setChallenge] = useState(0)
+  const autoAttemptedCode = useRef('')
 
   useEffect(() => {
     if (!resendAt) return
@@ -259,6 +260,21 @@ export function RegistrationPanel({ config, refreshMe, recovery = false }: {
     if (!action.busy) void action.run(work)
   }
 
+  async function verifyCode() {
+    const { status } = await api<{ status: 'verified' | 'existing' | 'unavailable' }>(purpose + '/verify', 'POST', { email, code })
+    setStage(status === 'verified' ? 'passkey' : status)
+  }
+
+  useEffect(() => {
+    if (stage !== 'code' || code.length !== 6) {
+      autoAttemptedCode.current = ''
+      return
+    }
+    if (action.busy || autoAttemptedCode.current === code) return
+    autoAttemptedCode.current = code
+    void action.run(verifyCode)
+  }, [code, stage, action.busy])
+
   return <section className="auth-page">
     <header className="page-heading">
       <h1>{recovery ? 'アカウント復旧' : '新規登録'}</h1>
@@ -281,16 +297,24 @@ export function RegistrationPanel({ config, refreshMe, recovery = false }: {
         <button className="button primary" disabled={action.busy || !token}>確認コードを送信</button>
       </form>}
       {stage === 'code' && <>
-        <form className="form auth-form" onSubmit={event => submit(event, async () => {
-          const { status } = await api<{ status: 'verified' | 'existing' | 'unavailable' }>(purpose + '/verify', 'POST', { email, code })
-          setStage(status === 'verified' ? 'passkey' : status)
-        })}>
-          <p>{email} に送信した6桁のコードを入力してください。有効期限は5分です。</p>
-          <label>確認コード
-            <input type="text" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6}
-              required value={code} onChange={event => setCode(event.currentTarget.value)} />
+        <form className="form auth-form" onSubmit={event => submit(event, verifyCode)}>
+          <p id={`${purpose}-code-hint`}>{email} に送信した6桁のコードを入力してください。有効期限は5分です。</p>
+          <label className="code-entry">
+            <span>確認コード</span>
+            <span className="code-entry-slots">
+              <span className="code-entry-display" aria-hidden="true">
+                {Array.from({ length: 6 }, (_, index) =>
+                  <span className={`code-entry-slot${code[index] ? ' is-filled' : ''}${code.length === index ? ' is-current' : ''}`}
+                    key={index}>{code[index] ?? ''}</span>)}
+              </span>
+              <input className="code-entry-control" type="text" inputMode="numeric" autoComplete="one-time-code" disabled={action.busy}
+                pattern="[0-9]{6}" required aria-label="確認コード（6桁）" aria-describedby={`${purpose}-code-hint`}
+                autoFocus value={code}
+                onClick={event => event.currentTarget.setSelectionRange(code.length, code.length)}
+                onChange={event => setCode(event.currentTarget.value.replace(/\D/g, '').slice(0, 6))} />
+            </span>
           </label>
-          <button type="submit" className="button primary" disabled={action.busy}>確認する</button>
+          <button type="submit" className="button secondary" disabled={action.busy || code.length !== 6}>確認する</button>
         </form>
         {!resendAt && <Turnstile size="compact" key={challenge} siteKey={config.turnstile} action={purpose + '_send'} onToken={setToken} />}
         <button type="button" className="button secondary" disabled={action.busy || resendAt > 0 || !token}
