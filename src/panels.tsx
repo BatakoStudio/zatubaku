@@ -576,6 +576,7 @@ export function PostsPanel() {
           {post.moderationReason && <p className="fine">{post.moderationReason}
             {!moderated && post.hideAt ? ` · 非公開予定 ${new Date(post.hideAt).toLocaleString('ja-JP')}` : ''}</p>}
           <div className="detail-actions">
+            {post.status === 'public' && !moderated && <a className="button secondary" href={`#post/${post.id}`}>公開ページを見る</a>}
             <button className="button secondary" disabled={moderated || post.hideAt !== null} onClick={() => setEdit(post)}>編集</button>
             <button className="button control" onClick={() => setDeleting(post)}><Trash2 size={16} />削除</button>
           </div>
