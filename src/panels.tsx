@@ -503,6 +503,9 @@ export function PostsPanel() {
     <Notice text={action.message} />
     {edit ? <form className="panel form post-editor" key={current?.id ?? 'new'} noValidate onSubmit={save}>
       <h2>{current ? '雑学を編集' : '雑学を投稿'}</h2>
+      {current?.status === 'public' && <p className="post-editor-note fine">
+        公開中の内容は審査が終わるまで表示されます。提出した更新内容は合格後に反映されます。
+      </p>}
       <label>タイトル<input name="title" required maxLength={limits.title} defaultValue={values?.title} /></label>
       <label>本文（公開時に必須）<textarea name="body" rows={7} maxLength={limits.body} defaultValue={values?.body} /></label>
       <label>カテゴリ<select name="category" defaultValue={values?.category}>{categories.map(item => <option key={item}>{item}</option>)}</select></label>
@@ -518,15 +521,57 @@ export function PostsPanel() {
       {!action.busy && !posts.length && <div className="blank panel">まだ投稿がありません。</div>}
       {posts.length > 0 && <ul className="card-list">{posts.map(post => {
         const moderated = post.status === 'hidden' || (post.hideAt !== null && post.hideAt <= Date.now())
+        const reviewContent = post.review && post.review.state !== 'approved' ? post.review.payload : null
+        const waitingForReview = post.review && ['queued', 'running'].includes(post.review.state)
+        const statusLabel = moderated ? '非公開'
+          : post.status === 'public' ? '公開中' : waitingForReview ? '審査中' : '下書き'
         return <li className="panel post-card" key={post.id}>
           <div className="detail-meta"><Category name={post.category} />
-            <span>{moderated ? '非公開' : post.status === 'draft' ? '下書き' : '公開中'}</span>
+            <span className="post-status-badge" data-status={moderated ? 'hidden' : post.status}>{statusLabel}</span>
+            {post.status === 'public' && waitingForReview && <span className="post-status-badge" data-status="reviewing">更新審査中</span>}
           </div>
-          <h2>{post.title}</h2>
-          {post.review && post.review.state !== 'approved' && <p className="fine">
-            {reviewStateLabels[post.review.state] ?? post.review.state}
-            {post.review.state === 'rejected' && post.review.reason && <> · {post.review.reason}</>}
-          </p>}
+          <details className="post-live-content">
+            <summary>
+              <ChevronRight size={18} aria-hidden />
+              <h2>{post.title}</h2>
+            </summary>
+            <div className="post-live-content-body">
+              <p>{post.body}</p>
+              <div className="tags">
+                <Category name={post.category} />
+                {post.tags.map(tag => <span key={tag}>{tag}</span>)}
+              </div>
+              {post.source && <Source url={post.source} />}
+            </div>
+          </details>
+          {post.review && post.review.state !== 'approved' && <details className="post-submission-preview"
+            data-state={post.review.state}>
+            <summary>
+              <span className="post-submission-label">審査提出版</span>
+              <span className="post-submission-heading">
+                <strong>
+                  {waitingForReview ? post.status === 'public' ? '更新の審査状況：' : '審査状況：' : '審査結果：'}
+                  {reviewStateLabels[post.review.state] ?? post.review.state}
+                </strong>
+              </span>
+              <ChevronRight size={17} aria-hidden />
+            </summary>
+            <div className="post-submission-content">
+              {post.status === 'public' && <p className="post-submission-note">
+                審査完了までは現在の公開内容が表示され、合格後に更新内容へ切り替わります。
+              </p>}
+              {post.review.state === 'rejected' && post.review.reason && <p className="post-review-reason">{post.review.reason}</p>}
+              {reviewContent && <div className="post-review-content">
+                <h3 className="post-review-title">{reviewContent.title}</h3>
+                <p>{reviewContent.body}</p>
+                <div className="tags">
+                  <Category name={reviewContent.category} />
+                  {reviewContent.tags.map(tag => <span key={tag}>{tag}</span>)}
+                </div>
+                {reviewContent.source && <Source url={reviewContent.source} />}
+              </div>}
+            </div>
+          </details>}
           <BiteCounts {...post.biteCounts} />
           {post.moderationReason && <p className="fine">{post.moderationReason}
             {!moderated && post.hideAt ? ` · 非公開予定 ${new Date(post.hideAt).toLocaleString('ja-JP')}` : ''}</p>}

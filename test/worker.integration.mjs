@@ -244,6 +244,11 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.equal((await call(`mine/${id}`, { method: 'PUT', cookie: writer, body: draftChange })).status, 200)
   assert.equal((await (await call(`posts/${id}`)).json()).body, draft.body)
   assert.equal(await DB.prepare("SELECT count(*) AS n FROM ai_reviews WHERE post_id = ?").bind(id).first('n'), 2)
+  const ownPost = await (await call('mine?offset=0', { cookie: writer })).json()
+  const pendingPost = ownPost.items.find(post => post.id === id)
+  assert.ok(pendingPost.review)
+  assert.equal(pendingPost.review.state, 'queued')
+  assert.equal(pendingPost.review.payload.body, draftChange.body)
   const generationId = crypto.randomUUID()
   await DB.prepare(`
     INSERT INTO ai_generations (id, day, slot, model, review_model, prompt_version, state, created_at)

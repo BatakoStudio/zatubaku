@@ -389,15 +389,27 @@ app.get('/api/mine', async c => {
   const offset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('offset') || '0')
   const rows = await db(c).select({
     ...getTableColumns(posts),
-    review: sql<string | null>`(SELECT json_object('state', state, 'reason', reason, 'payload', json(payload))
-      FROM ai_reviews WHERE post_id = ${posts.id} AND kind = 'member' AND state != 'superseded' AND (version = posts.content_version OR published_at IS NOT NULL)
-      ORDER BY created_at DESC, rowid DESC LIMIT 1)`,
     namedBites: sql<number>`(SELECT count(*) FROM eats WHERE eats.post_id = ${posts.id})`,
     anonymousBites: sql<number>`(SELECT count(*) FROM guest_eats WHERE guest_eats.post_id = ${posts.id})`,
   }).from(posts).where(and(eq(posts.authorId, user.id), sql`${posts.status} != 'deleted'`))
     .orderBy(desc(posts.createdAt), asc(posts.id)).limit(31).offset(offset)
-  const items = rows.slice(0, 30).map(({ namedBites, anonymousBites, review, ...post }) => ({
-    ...post, review: review ? JSON.parse(review) : null, biteCounts: { named: namedBites, anonymous: anonymousBites },
+  const ids = rows.slice(0, 30).map(post => post.id)
+  const reviews = ids.length ? await c.env.DB.prepare(`
+    SELECT r.post_id, json_object('state', r.state, 'reason', r.reason, 'payload', json(r.payload)) review
+    FROM ai_reviews r JOIN posts p ON p.id = r.post_id
+    WHERE r.post_id IN (${ids.map(() => '?').join(',')})
+      AND r.kind = 'member' AND r.state != 'superseded'
+      AND (r.version = p.content_version OR r.published_at IS NOT NULL)
+      AND r.rowid = (
+        SELECT latest.rowid FROM ai_reviews latest
+        WHERE latest.post_id = r.post_id AND latest.kind = 'member' AND latest.state != 'superseded'
+          AND (latest.version = p.content_version OR latest.published_at IS NOT NULL)
+        ORDER BY latest.created_at DESC, latest.rowid DESC LIMIT 1
+      )
+  `).bind(...ids).all<{ post_id: string; review: string }>() : { results: [] }
+  const reviewByPost = new Map(reviews.results.map(({ post_id, review }) => [post_id, JSON.parse(review)]))
+  const items = rows.slice(0, 30).map(({ namedBites, anonymousBites, ...post }) => ({
+    ...post, review: reviewByPost.get(post.id) ?? null, biteCounts: { named: namedBites, anonymous: anonymousBites },
   }))
   return c.json({ items, next: rows.length > 30 ? offset + 30 : null })
 })
