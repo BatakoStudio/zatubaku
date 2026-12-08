@@ -510,7 +510,11 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.equal(admin.status, 200)
   const { claims, reports } = await admin.json()
   assert.equal(claims.length, 1)
-  assert.equal(reports.find(report => report.post_id === id)?.reason, 'copyright')
+  const reportedPost = reports.find(report => report.post_id === id)
+  assert.equal(reportedPost.reason, 'copyright')
+  assert.equal(reportedPost.post_title, draft.title)
+  assert.equal(reportedPost.post_body, draft.body)
+  assert.equal(reportedPost.author_id, 'writer-fixture')
 
   await t.test('Google creates and signs into verified users and rejects unverified addresses and email-only linkage', async () => {
     async function callback(profile) {

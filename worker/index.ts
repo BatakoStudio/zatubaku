@@ -753,7 +753,13 @@ app.get('/api/admin', async c => {
         OR (?3 = 'generation_all' AND generation_state IN ('queued', 'running', 'failed', 'skipped', 'generated'))
       ORDER BY ${order}, id LIMIT 31 OFFSET ?4
     `).bind(now, kind, state, articleOffset),
-    c.env.DB.prepare('SELECT id, post_id, reason, active, created_at FROM reports ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
+    c.env.DB.prepare(`
+      SELECT r.id, r.post_id, r.reason, r.active, r.created_at, r.notified_at, r.notification_attempts,
+        p.title AS post_title, p.body AS post_body, p.kind AS post_kind, p.status AS post_status,
+        p.author_id, p.category AS post_category, p.source AS post_source
+      FROM reports r LEFT JOIN posts p ON p.id = r.post_id
+      ORDER BY r.created_at DESC, r.id LIMIT 31 OFFSET ?
+    `).bind(offset),
     c.env.DB.prepare('SELECT id, post_link, email, details, created_at, notified_at, notification_attempts FROM rights_claims ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),
     c.env.DB.prepare('SELECT name, value FROM settings'),
     c.env.DB.prepare('SELECT id, email, subject, body, created_at, completed_at, notified_at, notification_attempts FROM inquiries ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),

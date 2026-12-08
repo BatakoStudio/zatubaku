@@ -804,7 +804,12 @@ type AdminData = {
     review_model: string | null; generation_model: string | null; generation_error: string | null;
     generation_state: string | null; created_at: number; activity_at: number;
     review_title: string | null; review_body: string | null; review_source: string | null }[]
-  reports: { id: string; post_id: string; reason: keyof typeof reportReasons; active: number }[]
+  reports: {
+    id: string; post_id: string; reason: keyof typeof reportReasons; active: number; created_at: number
+    notified_at: number | null; notification_attempts: number
+    post_title: string | null; post_body: string | null; post_kind: string | null
+    post_status: string | null; author_id: string | null; post_category: string | null; post_source: string | null
+  }[]
   claims: { id: string; post_link: string; email: string; details: string; created_at: number; notified_at: number | null; notification_attempts: number }[]
   inquiries: { id: string; email: string; subject: string; body: string; created_at: number; completed_at: number | null; notified_at: number | null; notification_attempts: number }[]
   settings: { name: string; value: number }[]
@@ -1100,25 +1105,103 @@ export function AdminPanel() {
       </div>
       <div className="panel form admin-panel">
         <h2>通報</h2>
-        {!data.reports.length && <p className="fine">通報はありません。</p>}
-        {data.reports.map(report => <div className="admin-row admin-record" key={report.id}>
-          <strong>{reportReasons[report.reason]}</strong><p className="fine">投稿ID {report.post_id}</p>
-          <button className="button secondary" onClick={() => change('dismiss', report.id)} disabled={action.busy || !report.active}>
-            {report.active ? '通報を却下' : '対応済み'}
-          </button>
-        </div>)}
+        {!data.reports.length && <p className="admin-empty">通報はありません。</p>}
+        <div className="admin-case-list">
+          {data.reports.map(report => {
+            const notificationStatus = report.notified_at !== null
+              ? { label: 'メール通知済み', status: 'public' }
+              : report.notification_attempts >= 5 || report.created_at <= Date.now() - 23 * 3_600_000
+                ? { label: 'メール通知停止', status: 'failed' }
+                : { label: 'メール通知待ち', status: 'queued' }
+            return <details className="admin-case" key={report.id}>
+              <summary>
+                <ChevronRight size={17} aria-hidden />
+                <span className="admin-case-heading">
+                  <span className="admin-case-badges">
+                    <span className="admin-badge" data-status={report.active ? 'rejected' : 'held'}>
+                      {report.active ? '未対応' : '対応済み'}
+                    </span>
+                    <span className="admin-badge" data-status="queued">{reportReasons[report.reason]}</span>
+                  </span>
+                  <strong>{report.post_title || '対象の投稿を特定できません'}</strong>
+                  <span className="admin-case-subtitle">
+                    {report.post_category ?? 'カテゴリ不明'} · {report.post_kind === 'member' ? 'ユーザー投稿'
+                      : report.post_kind === 'ai' ? 'AI生成' : report.post_kind === 'official' ? '公式コンテンツ' : '投稿なし'}
+                  </span>
+                </span>
+                <time dateTime={new Date(report.created_at).toISOString()}>
+                  {new Date(report.created_at).toLocaleString('ja-JP')}
+                </time>
+              </summary>
+              <div className="admin-case-content">
+                <div>
+                  <span className="admin-case-label">対象の投稿内容</span>
+                  <p className="admin-case-copy">{report.post_body || '本文はありません。'}</p>
+                </div>
+                <div className="admin-case-meta">
+                  <span>投稿状態 <strong>{report.post_status ? adminArticleStates[report.post_status] ?? report.post_status : '投稿なし'}</strong></span>
+                  <span>投稿ID <code>{report.post_id}</code></span>
+                  {report.author_id && <span>投稿者ID <code>{report.author_id}</code></span>}
+                  <span>通報ID <code>{report.id}</code></span>
+                </div>
+                {report.post_source && <Source url={report.post_source} />}
+                <div className="admin-case-actions">
+                  <span className="admin-badge" data-status={notificationStatus.status}>{notificationStatus.label}</span>
+                  <button className="button secondary" onClick={() => change('dismiss', report.id)} disabled={action.busy || !report.active}>
+                    {report.active ? '通報を却下' : '対応済み'}
+                  </button>
+                </div>
+              </div>
+            </details>
+          })}
+        </div>
       </div>
       <div className="panel form admin-panel">
         <h2>権利侵害の申出</h2>
-        {!data.claims.length && <p className="fine">申出はありません。</p>}
-        {data.claims.map(claim => <div className="admin-row admin-record" key={claim.id}>
-          <a className="text-link" href={claim.post_link} rel="noopener noreferrer" target="_blank">{claim.post_link}</a>
-          <p className="fine">{claim.email}</p><p className="article-body">{claim.details}</p>
-          <p className="fine">{claim.notified_at !== null ? '通知済み' : claim.notification_attempts >= 5 || claim.created_at <= Date.now() - 23 * 3_600_000 ? '通知停止・未送信' : '通知待ち'}</p>
-          <button className="button danger" disabled={action.busy} onClick={() => setConfirmation({
-            action: 'close_claim', id: claim.id, text: '対応済みの申出と連絡先を削除しますか？',
-          })}>対応済みにして削除</button>
-        </div>)}
+        {!data.claims.length && <p className="admin-empty">権利侵害の申出はありません。</p>}
+        <div className="admin-case-list">
+          {data.claims.map(claim => {
+            const notificationStatus = claim.notified_at !== null
+              ? { label: 'メール通知済み', status: 'public' }
+              : claim.notification_attempts >= 5 || claim.created_at <= Date.now() - 23 * 3_600_000
+                ? { label: 'メール通知停止', status: 'failed' }
+                : { label: 'メール通知待ち', status: 'queued' }
+            return <details className="admin-case" key={claim.id}>
+              <summary>
+                <ChevronRight size={17} aria-hidden />
+                <span className="admin-case-heading">
+                  <span className="admin-case-badges">
+                    <span className="admin-badge" data-status="rejected">未対応</span>
+                    <span className="admin-badge" data-status={notificationStatus.status}>{notificationStatus.label}</span>
+                  </span>
+                  <strong className="admin-case-summary-copy">{claim.details}</strong>
+                  <span className="admin-case-subtitle">{claim.email}</span>
+                </span>
+                <time dateTime={new Date(claim.created_at).toISOString()}>
+                  {new Date(claim.created_at).toLocaleString('ja-JP')}
+                </time>
+              </summary>
+              <div className="admin-case-content">
+                <a className="admin-case-target" href={claim.post_link} rel="noopener noreferrer" target="_blank">
+                  対象コンテンツを開く <ExternalLink size={15} aria-hidden />
+                </a>
+                <div>
+                  <span className="admin-case-label">申出内容</span>
+                  <p className="admin-case-copy">{claim.details}</p>
+                </div>
+                <div className="admin-case-meta">
+                  <span>申出ID <code>{claim.id}</code></span>
+                  <span>連絡先 <a className="text-link" href={`mailto:${claim.email}`}>{claim.email}</a></span>
+                </div>
+                <div className="admin-case-actions">
+                  <button className="button danger" disabled={action.busy} onClick={() => setConfirmation({
+                    action: 'close_claim', id: claim.id, text: '対応済みの申出と連絡先を削除しますか？',
+                  })}>対応済みにして削除</button>
+                </div>
+              </div>
+            </details>
+          })}
+        </div>
       </div>
       <div className="panel form admin-panel">
         <h2>お問い合わせ</h2>
