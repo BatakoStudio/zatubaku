@@ -521,6 +521,10 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.equal(reportedPost.post_tags, JSON.stringify(draft.tags))
   assert.equal(reportedPost.post_source, draft.source)
   assert.equal(reportedPost.author_id, 'writer-fixture')
+  assert.equal((await call('admin', {
+    method: 'POST', cookie: staff, body: { action: 'hide', id },
+  })).status, 200)
+  assert.equal((await call(`posts/${id}`)).status, 404)
 
   await t.test('Google creates and signs into verified users and rejects unverified addresses and email-only linkage', async () => {
     async function callback(profile) {
