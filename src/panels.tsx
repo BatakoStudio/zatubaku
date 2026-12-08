@@ -500,6 +500,14 @@ export function PostsPanel() {
   const [next, setNext] = useState<number | null>(null)
   const [deleting, setDeleting] = useState<OwnPost | null>(null)
   const [moderationMatches, setModerationMatches] = useState<ModerationMatch[]>([])
+  const [limitOverrideSubmission, setLimitOverrideSubmission] = useState<{
+    path: string
+    method: 'POST' | 'PUT'
+    body: {
+      title: string; body: string; category: string; tags: string[]; source: string
+      status: 'public'; requestId: string
+    }
+  } | null>(null)
   const action = useAction()
   const request = useRef<{ data: string; id: string } | null>(null)
   const titleRef = useRef<HTMLInputElement>(null)
@@ -548,8 +556,16 @@ export function PostsPanel() {
         if (error instanceof ApiError && error.code === 'POST_TEXT_MODERATION') {
           setModerationMatches(error.matches)
         }
+        if (error instanceof ApiError && error.code === 'REVIEW_SUBMISSION_LIMIT' && error.canOverrideReviewLimit) {
+          setLimitOverrideSubmission({
+            path: current ? `mine/${current.id}` : 'mine',
+            method: current ? 'PUT' : 'POST',
+            body: { ...payload, status: 'public', requestId },
+          })
+        }
         throw error
       }
+      setLimitOverrideSubmission(null)
       request.current = null
       setEdit(null)
       await load()
@@ -566,7 +582,8 @@ export function PostsPanel() {
       }}><Plus size={18} aria-hidden />新しい雑学</button>}
     </div>
     <Notice text={action.message} />
-    {edit ? <form className="panel form post-editor" key={current?.id ?? 'new'} noValidate onSubmit={save}>
+    {edit ? <form className="panel form post-editor" key={current?.id ?? 'new'} noValidate onSubmit={save}
+      onChange={() => { setLimitOverrideSubmission(null); action.clear() }}>
       <h2>{current ? '雑学を編集' : '雑学を投稿'}</h2>
       {current?.status === 'public' && <p className="post-editor-note fine">
         公開中の内容は審査が終わるまで表示されます。提出した更新内容は合格後に反映されます。
@@ -574,16 +591,16 @@ export function PostsPanel() {
       <label>タイトル<input ref={titleRef} name="title" required maxLength={limits.title} defaultValue={values?.title}
         aria-invalid={moderationMatches.some(match => match.field === 'title') || undefined}
         aria-describedby={moderationMatches.some(match => match.field === 'title') ? 'post-moderation-feedback' : undefined}
-        onChange={() => { setModerationMatches([]); action.clear() }} /></label>
+        onChange={() => { setModerationMatches([]); setLimitOverrideSubmission(null); action.clear() }} /></label>
       <label>本文（公開時に必須）<textarea ref={bodyRef} name="body" rows={7} maxLength={limits.body} defaultValue={values?.body}
         aria-invalid={moderationMatches.some(match => match.field === 'body') || undefined}
         aria-describedby={moderationMatches.some(match => match.field === 'body') ? 'post-moderation-feedback' : undefined}
-        onChange={() => { setModerationMatches([]); action.clear() }} /></label>
+        onChange={() => { setModerationMatches([]); setLimitOverrideSubmission(null); action.clear() }} /></label>
       <label>カテゴリ<select name="category" defaultValue={values?.category}>{categories.map(item => <option key={item}>{item}</option>)}</select></label>
       <label>タグ（読点またはカンマで区切る。5個まで）<input ref={tagsRef} name="tags" defaultValue={values?.tags.join('、')} maxLength={104}
         aria-invalid={moderationMatches.some(match => match.field === 'tags') || undefined}
         aria-describedby={moderationMatches.some(match => match.field === 'tags') ? 'post-moderation-feedback' : undefined}
-        onChange={() => { setModerationMatches([]); action.clear() }} /></label>
+        onChange={() => { setModerationMatches([]); setLimitOverrideSubmission(null); action.clear() }} /></label>
       <label>情報源（公開時に必須）<input name="source" type="url" placeholder="example.com" maxLength={400} defaultValue={values?.source}
         onBlur={event => { event.currentTarget.value = completeHttpsUrl(event.currentTarget.value) }} /></label>
       {moderationMatches.length > 0 && <div id="post-moderation-feedback" className="moderation-feedback" role="alert">
@@ -605,9 +622,23 @@ export function PostsPanel() {
       </div>}
       <div className="detail-actions">
         <button className="button primary" value="public" disabled={action.busy}>審査に提出する</button>
+        {limitOverrideSubmission && <button type="button" className="button secondary" disabled={action.busy}
+          onClick={() => void action.run(async () => {
+            const submission = limitOverrideSubmission
+            await api(submission.path, submission.method, {
+              ...submission.body, devReviewLimitOverride: true,
+            })
+            setLimitOverrideSubmission(null)
+            request.current = null
+            setEdit(null)
+            await load()
+          }, '審査に提出しました（開発用の上限超過）。')}>
+          開発用：上限を超えて再提出
+        </button>}
         {current?.status !== 'public' && <button className="button secondary" value="draft" disabled={action.busy}>下書き保存</button>}
         <button type="button" className="button control" onClick={() => {
           setModerationMatches([])
+          setLimitOverrideSubmission(null)
           action.clear()
           setEdit(null)
         }}>キャンセル</button>

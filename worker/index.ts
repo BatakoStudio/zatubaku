@@ -47,6 +47,7 @@ const postInput = z.object({
   source: z.string().trim().max(400),
   status: z.enum(['public', 'draft']),
   requestId: z.uuidv4().optional(),
+  devReviewLimitOverride: z.boolean().optional(),
 }).refine(data => data.status === 'draft' || data.body.length > 0)
   .refine(data => data.status === 'draft' && !data.source || httpsSource.safeParse(data.source).success,
   '公開する雑学には HTTPS の情報源が必要です。')
@@ -64,6 +65,21 @@ function validatePostText(c: RequestContext, data: z.output<typeof postInput>) {
     ? 'The post contains inappropriate wording. Please revise the content.'
     : '不適切な表現が含まれています。投稿内容を見直してください。'
   throw new PostTextModerationException(message, matches)
+}
+
+function canOverrideReviewLimit(c: RequestContext) {
+  const isLoopback = (hostname: string) =>
+    hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'
+  return c.env.DEV_REVIEW_LIMIT_OVERRIDE === '1'
+    && isLoopback(new URL(c.req.url).hostname)
+    && isLoopback(getOrigin(c.env).hostname)
+}
+
+function reviewLimitOverride(c: RequestContext, userId: string, postId: string, reviewId: string, now: number) {
+  return c.env.DB.prepare(`
+    INSERT INTO ai_review_limit_overrides (review_id, user_id, post_id, expires_at)
+    VALUES (?, ?, ?, ?)
+  `).bind(reviewId, userId, postId, now + 30_000)
 }
 
 function db(c: RequestContext) {
@@ -147,7 +163,11 @@ app.onError((error, c) => {
   if (cause.message.includes('review_in_progress')) {
     return c.json({ error: '審査を実行中のため、内容を更新できません。審査完了後に再度お試しください。' }, 409)
   }
-  if (cause.message.includes('review_submission_limit')) return c.json({ error: '審査の提出上限に達しました。時間をおいてお試しください。' }, 429)
+  if (cause.message.includes('review_submission_limit')) return c.json({
+    error: '審査の提出上限に達しました。時間をおいてお試しください。',
+    code: 'REVIEW_SUBMISSION_LIMIT',
+    canOverrideReviewLimit: canOverrideReviewLimit(c),
+  }, 429)
   if (cause.message.includes('post_daily_limit')) return c.json({ error: '本日の新規投稿上限に達しました。' }, 429)
   if (cause.message.includes('report_daily_limit')) return c.json({ error: '本日の通報上限に達しました。' }, 429)
   if (cause.message.includes('report_ineligible')) return c.json({ error: 'この雑学を通報できません。' }, 400)
@@ -460,6 +480,7 @@ app.post('/api/mine', async c => {
   const user = await identity(c, true)
   if (!(await enabled(c.env, 'member_posts'))) throw originError()
   const data = await input(c, postInput, '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。')
+  if (data.devReviewLimitOverride && (data.status !== 'public' || !canOverrideReviewLimit(c))) throw originError()
   validatePostText(c, data)
   const now = Date.now()
   const id = data.requestId ?? crypto.randomUUID()
@@ -477,7 +498,10 @@ app.post('/api/mine', async c => {
       data.source, titleFingerprint, now, now),
     disclosureForUser(c.env.DB, c.req.raw, 'post_created', user.id, now, id),
   ]
-  if (data.status === 'public') write.push(enqueueMemberReview(c, user.id, id, id, data, now))
+  if (data.status === 'public') {
+    if (data.devReviewLimitOverride) write.push(reviewLimitOverride(c, user.id, id, id, now))
+    write.push(enqueueMemberReview(c, user.id, id, id, data, now))
+  }
   await c.env.DB.batch(write)
   return c.json({ id }, 201)
 })
@@ -487,6 +511,7 @@ app.put('/api/mine/:id', async c => {
   if (!(await enabled(c.env, 'member_posts'))) throw originError()
   const id = parse(idSchema, c.req.param('id'))
   const data = await input(c, postInput, '投稿内容を確認してください。必須項目、文字数、情報源URLを見直してください。')
+  if (data.devReviewLimitOverride && (data.status !== 'public' || !canOverrideReviewLimit(c))) throw originError()
   validatePostText(c, data)
   const now = Date.now()
   const disclosure = disclosureForPost(c.env.DB, c.req.raw, 'post_edited', user.id, id, now)
@@ -496,14 +521,17 @@ app.put('/api/mine/:id', async c => {
       SELECT 1 FROM ai_reviews r JOIN posts p ON p.id = r.post_id
       WHERE r.id = ? AND p.id = ? AND p.author_id = ? AND r.kind = 'member'
     `).bind(reviewId, id, user.id).first()) return c.json({ ok: true })
-    const [, , inserted] = await c.env.DB.batch([
+    const write = [
       disclosure,
       c.env.DB.prepare(`
         UPDATE ai_reviews SET state = 'superseded', finished_at = ? WHERE post_id = ? AND kind = 'member'
           AND state = 'queued' AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND author_id = ? AND ${editablePost})
       `).bind(now, id, id, user.id),
-      enqueueMemberReview(c, user.id, id, reviewId, data, now),
-    ])
+    ]
+    if (data.devReviewLimitOverride) write.push(reviewLimitOverride(c, user.id, id, reviewId, now))
+    write.push(enqueueMemberReview(c, user.id, id, reviewId, data, now))
+    const results = await c.env.DB.batch(write)
+    const inserted = results[results.length - 1]
     if (!inserted.meta.changes) throw new HTTPException(409, { message: '公開制限中、または編集できない雑学です。' })
   } else {
     const current = await c.env.DB.prepare('SELECT status FROM posts WHERE id = ? AND author_id = ?').bind(id, user.id).first<string>('status')

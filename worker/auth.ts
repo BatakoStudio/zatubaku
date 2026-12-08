@@ -16,6 +16,7 @@ export interface Bindings {
   READ_LIMIT: RateLimit
   WRITE_LIMIT: RateLimit
   APP_ORIGIN?: string
+  DEV_REVIEW_LIMIT_OVERRIDE?: string
   BETTER_AUTH_SECRET?: string
   GOOGLE_CLIENT_ID?: string
   GOOGLE_CLIENT_SECRET?: string

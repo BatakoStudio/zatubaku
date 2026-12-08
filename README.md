@@ -25,7 +25,7 @@ npm run test:worker
 npm audit --audit-level=moderate
 ```
 
-`npm run test:worker` は本番用にビルドした Worker を隔離したローカル環境で起動し、投稿・通報による公開制限・権利侵害の申出・管理者権限を確認します。D1 はテストごとに作成し、Turnstile の応答はテスト内で再現します。本番の認証情報や Cloudflare アカウントは不要です。
+`npm run test:worker` は本番用にビルドした Worker を隔離したローカル環境で起動し、投稿・審査提出上限と開発用の一回限りの続行・通報による公開制限・権利侵害の申出・管理者権限を確認します。D1 はテストごとに作成し、Turnstile の応答はテスト内で再現します。本番の認証情報や Cloudflare アカウントは不要です。
 
 DBスキーマは `worker/schema.ts`、マイグレーションは `db/migrations/` にあります。ローカルDBを初期化し直すには `npm run db:reset` を実行します。この操作はローカルD1のデータを削除し、マイグレーションとシードを順に適用します。
 
@@ -45,6 +45,7 @@ DBスキーマは `worker/schema.ts`、マイグレーションは `db/migration
 | 設定 | 用途 |
 | --- | --- |
 | `APP_ORIGIN` | サービスのオリジン。ローカルは `http://localhost:5173` |
+| `DEV_REVIEW_LIMIT_OVERRIDE` | 既定値は `0`（無効）。ローカルで `1` にすると、審査提出上限エラー後に明示操作した1回だけ続行可能。本番・stagingには設定しない |
 | `BETTER_AUTH_SECRET` | 十分なエントロピーのある32文字以上の秘密値。例 `openssl rand -hex 32` |
 | `GOOGLE_CLIENT_ID`、`GOOGLE_CLIENT_SECRET` | Google OAuth ウェブアプリの認証情報。ローカルのコールバックは `http://localhost:5173/api/auth/callback/google` |
 | `RESEND_API_KEY` | Resendの送信キー。本番ではWorkers Secretsに登録 |

@@ -87,6 +87,7 @@ test('the built Worker enforces access, moderation visibility, and contact form 
       })),
       vars: {
         APP_ORIGIN: origin, ADMIN_USER_EMAILS: 'staff-fixture@example.invalid', TURNSTILE_SITE_KEY: 'site-key-fixture',
+        DEV_REVIEW_LIMIT_OVERRIDE: '1',
         BETTER_AUTH_SECRET: secret, TURNSTILE_SECRET: 'turnstile-secret-fixture',
         REGISTRATION_MAIL_HOURLY_LIMIT: '40', RESEND_API_KEY: 'resend-fixture', MAIL_FROM: 'sender@example.invalid', MAIL_REPLY_TO: 'reply@example.invalid',
         GOOGLE_CLIENT_ID: 'oauth-fixture.apps.googleusercontent.com', GOOGLE_CLIENT_SECRET: 'oauth-secret-fixture',
@@ -179,6 +180,74 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     title: '結合テストの雑学', body: '公開状態を通しで確認するための雑学です。', category: '科学',
     source: 'https://example.invalid/source', tags: [], status: 'draft',
   }
+  const minuteLimitWriter = await createLocalUser(DB, secret, 'minute-limit-fixture')
+  const minuteLimitPostId = crypto.randomUUID()
+  const minuteLimitPost = await call('mine', {
+    method: 'POST', cookie: minuteLimitWriter, ip: '198.51.100.230',
+    body: { ...draft, status: 'public', requestId: minuteLimitPostId },
+  })
+  assert.equal(minuteLimitPost.status, 201)
+  await DB.prepare("UPDATE ai_reviews SET state = 'failed' WHERE id = ?").bind(minuteLimitPostId).run()
+  const tooSoonReview = { ...draft, status: 'public', requestId: crypto.randomUUID() }
+  const minuteLimitResponse = await call(`mine/${minuteLimitPostId}`, {
+    method: 'PUT', cookie: minuteLimitWriter, ip: '198.51.100.230', body: tooSoonReview,
+  })
+  assert.equal(minuteLimitResponse.status, 429)
+  assert.deepEqual(await minuteLimitResponse.json(), {
+    error: '審査の提出上限に達しました。時間をおいてお試しください。',
+    code: 'REVIEW_SUBMISSION_LIMIT',
+    canOverrideReviewLimit: true,
+  })
+  const minuteOverride = await call(`mine/${minuteLimitPostId}`, {
+    method: 'PUT', cookie: minuteLimitWriter, ip: '198.51.100.230',
+    body: { ...tooSoonReview, devReviewLimitOverride: true },
+  })
+  assert.equal(minuteOverride.status, 200)
+  assert.equal(await DB.prepare('SELECT count(*) AS n FROM ai_review_limit_overrides').first('n'), 0)
+  const minuteLimitAgain = await call(`mine/${minuteLimitPostId}`, {
+    method: 'PUT', cookie: minuteLimitWriter, ip: '198.51.100.230',
+    body: { ...tooSoonReview, requestId: crypto.randomUUID() },
+  })
+  assert.equal(minuteLimitAgain.status, 429)
+
+  const dailyLimitWriter = await createLocalUser(DB, secret, 'daily-limit-fixture')
+  const dailyLimitPostIds = Array.from({ length: 7 }, () => crypto.randomUUID())
+  for (let index = 0; index < dailyLimitPostIds.length; index++) {
+    const id = dailyLimitPostIds[index]
+    const createdAt = Date.now() - (dailyLimitPostIds.length - index) * 86_400_001
+    await DB.prepare(`
+      INSERT INTO posts (id, author_id, kind, status, title, body, category, tags, source, fingerprint, created_at, updated_at)
+      VALUES (?, 'daily-limit-fixture', 'member', 'draft', ?, ?, ?, '[]', ?, ?, ?, ?)
+    `).bind(id, `上限テスト ${index}`, draft.body, draft.category, draft.source, `fingerprint-${id}`, createdAt, createdAt).run()
+  }
+  for (const id of dailyLimitPostIds.slice(0, 5)) {
+    const response = await call(`mine/${id}`, {
+      method: 'PUT', cookie: dailyLimitWriter, ip: '198.51.100.231',
+      body: { ...draft, status: 'public', requestId: crypto.randomUUID() },
+    })
+    assert.equal(response.status, 200)
+  }
+  const dailyLimitRequestId = crypto.randomUUID()
+  const dailyLimitSubmission = {
+    ...draft, title: '上限後の投稿', status: 'public', requestId: dailyLimitRequestId,
+  }
+  const dailyLimitResponse = await call(`mine/${dailyLimitPostIds[5]}`, {
+    method: 'PUT', cookie: dailyLimitWriter, ip: '198.51.100.231', body: dailyLimitSubmission,
+  })
+  assert.equal(dailyLimitResponse.status, 429)
+  assert.equal((await dailyLimitResponse.json()).code, 'REVIEW_SUBMISSION_LIMIT')
+  const dailyOverride = await call(`mine/${dailyLimitPostIds[5]}`, {
+    method: 'PUT', cookie: dailyLimitWriter, ip: '198.51.100.231',
+    body: { ...dailyLimitSubmission, devReviewLimitOverride: true },
+  })
+  assert.equal(dailyOverride.status, 200)
+  assert.equal(await DB.prepare('SELECT count(*) AS n FROM ai_review_limit_overrides').first('n'), 0)
+  const dailyLimitAgain = await call(`mine/${dailyLimitPostIds[6]}`, {
+    method: 'PUT', cookie: dailyLimitWriter, ip: '198.51.100.231',
+    body: { ...dailyLimitSubmission, title: 'さらに次の投稿', requestId: crypto.randomUUID() },
+  })
+  assert.equal(dailyLimitAgain.status, 429)
+
   const postsBeforeFilter = await DB.prepare('SELECT count(*) AS n FROM posts WHERE author_id = ?')
     .bind('writer-fixture').first('n')
   const reviewsBeforeFilter = await DB.prepare("SELECT count(*) AS n FROM ai_reviews WHERE kind = 'member'")
@@ -356,7 +425,10 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   const queuedReview = await DB.prepare("SELECT id FROM ai_reviews WHERE post_id = ? AND state = 'queued'").bind(id).first('id')
   await DB.prepare("UPDATE ai_reviews SET state = 'running' WHERE id = ?").bind(queuedReview).run()
   assert.equal((await call(`mine/${id}`, {
-    method: 'PUT', cookie: writer, body: { ...correctedChange, body: '審査中には更新できない内容です。', requestId: crypto.randomUUID() },
+    method: 'PUT', cookie: writer, body: {
+      ...correctedChange, body: '審査中には更新できない内容です。',
+      requestId: crypto.randomUUID(), devReviewLimitOverride: true,
+    },
   })).status, 409)
   await DB.prepare("UPDATE ai_reviews SET state = 'queued' WHERE id = ?").bind(queuedReview).run()
   const generationId = crypto.randomUUID()

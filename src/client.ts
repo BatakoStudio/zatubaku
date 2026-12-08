@@ -31,6 +31,7 @@ export class ApiError extends Error {
     message: string,
     readonly code?: string,
     readonly matches: ModerationMatch[] = [],
+    readonly canOverrideReviewLimit = false,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -70,12 +71,15 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!response.ok) {
-    const detail = await response.json().catch(() => null) as { error?: unknown; code?: unknown; matches?: unknown } | null
+    const detail = await response.json().catch(() => null) as {
+      error?: unknown; code?: unknown; matches?: unknown; canOverrideReviewLimit?: unknown
+    } | null
     const code = typeof detail?.code === 'string' ? detail.code : undefined
     throw new ApiError(
       typeof detail?.error === 'string' ? detail.error : '通信に失敗しました。',
       code,
       code === 'POST_TEXT_MODERATION' ? parseModerationMatches(detail?.matches) : [],
+      code === 'REVIEW_SUBMISSION_LIMIT' && detail?.canOverrideReviewLimit === true,
     )
   }
   return response.json() as Promise<T>
