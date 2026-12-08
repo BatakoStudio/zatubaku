@@ -346,6 +346,34 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 .admin-page > .page-heading { padding-bottom: 18px; border-bottom: 1px solid var(--frame); }
 .admin-panel { margin: 0; padding: clamp(16px, 4vw, 28px); gap: 14px; align-content: start; }
 .admin-panel h2 { color: var(--accent); }
+.ai-settings { gap: 18px; }
+.ai-probe {
+  overflow: hidden; border: 1px solid var(--frame); border-radius: 14px;
+  background: var(--background);
+}
+.ai-probe > summary {
+  display: flex; min-height: 48px; align-items: center; gap: 9px;
+  padding: 10px 14px; color: var(--ink); cursor: pointer; list-style: none;
+  font-size: .88rem; font-weight: 720; transition: background .16s ease;
+}
+.ai-probe > summary::-webkit-details-marker { display: none; }
+.ai-probe > summary:hover, .ai-probe[open] > summary { background: var(--soft); }
+.ai-probe > summary > svg { flex: 0 0 auto; color: var(--accent); transition: transform .16s ease; }
+.ai-probe[open] > summary > svg { transform: rotate(90deg); }
+.ai-probe-content { display: grid; gap: 12px; padding: 14px; }
+.ai-probe-content > .fine { margin: 0; }
+.ai-probe-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.ai-probe-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end;
+  gap: 8px; padding: 12px; border: 1px solid var(--frame); border-radius: 11px;
+  background: var(--surface);
+}
+.ai-probe-row label { min-width: 0; }
+.ai-probe-row select { min-width: 0; font-size: .88rem; }
+.ai-probe-button { min-width: 84px; min-height: 40px !important; padding: 7px 12px; }
+.ai-probe-result { margin: 0; padding: 8px 2px 0; }
+.ai-probe-result[data-state="success"] { color: var(--accent); }
+.ai-probe-result[data-state="error"] { color: var(--muted); }
 .admin-panel .switch-row {
   position: relative; display: flex; min-height: 68px; align-items: center; gap: 16px;
   padding: 12px 14px; border: 1px solid var(--frame); border-radius: 14px;
@@ -416,6 +444,7 @@ h2 { font-size: 1.14rem; font-weight: 800; }
 .detail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 13px; }
 
 @media (max-width: 700px) {
+  .ai-probe-grid { grid-template-columns: 1fr; }
   .topbar-inner { min-height: 64px; padding: 0 14px; gap: 8px; flex-wrap: wrap; }
   .topbar nav { order: 3; width: 100%; justify-content: center; padding-bottom: 7px; }
   .topbar nav a { flex: 1; justify-content: center; max-width: 210px; min-height: 37px; padding: 6px 10px; }

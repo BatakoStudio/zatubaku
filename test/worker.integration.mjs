@@ -245,15 +245,36 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.equal((await (await call(`posts/${id}`)).json()).body, draft.body)
   assert.equal(await DB.prepare("SELECT count(*) AS n FROM ai_reviews WHERE post_id = ?").bind(id).first('n'), 2)
   assert.equal((await call('admin/ai', { cookie: reader })).status, 403)
-  assert.equal((await call('admin/ai', { method: 'POST', cookie: reader, body: { action: 'count', count: 6 } })).status, 403)
-  assert.equal((await call('admin/ai', { method: 'POST', cookie: staff,
-    body: { action: 'save_model', purpose: 'review', model: 'unknown-model' } })).status, 400)
-  const originalModel = (await (await call('admin/ai', { cookie: staff })).json()).config.review_model
-  assert.equal((await call('admin/ai', { method: 'POST', cookie: staff,
-    body: { action: 'save_model', purpose: 'review', model: '@cf/qwen/qwen3-30b-a3b-fp8' } })).status, 409)
-  assert.equal((await (await call('admin/ai', { cookie: staff })).json()).config.review_model, originalModel)
-  assert.equal((await call('admin/ai', { method: 'POST', cookie: staff, body: { action: 'count', count: 6 } })).status, 200)
-  assert.equal((await (await call('admin/ai', { cookie: staff })).json()).config.daily_count, 6)
+  assert.equal((await call('admin/ai/probe', { method: 'POST', cookie: reader,
+    body: { model: '@cf/ibm-granite/granite-4.0-h-micro', purpose: 'review' } })).status, 403)
+  const unavailableProbe = await call('admin/ai/probe', { method: 'POST', cookie: staff,
+    body: { model: '@cf/ibm-granite/granite-4.0-h-micro', purpose: 'review' } })
+  assert.deepEqual(await unavailableProbe.json(), { result: 'binding_unavailable' })
+  assert.equal((await call('admin/ai/probe', { method: 'POST', cookie: staff,
+    body: { model: 'unknown-model', purpose: 'review' } })).status, 400)
+  const forbiddenSettings = { action: 'save', config: {
+    daily_count: 6, generation_model: '@cf/qwen/qwen3-30b-a3b-fp8',
+    review_model: '@cf/ibm-granite/granite-4.0-h-micro',
+  } }
+  assert.equal((await call('admin/ai', { method: 'POST', cookie: reader, body: forbiddenSettings })).status, 403)
+  const settingsBefore = (await (await call('admin/ai', { cookie: staff })).json()).config
+  assert.equal((await call('admin/ai', { method: 'POST', cookie: staff, body: {
+    action: 'save', config: { ...settingsBefore, daily_count: 25 },
+  } })).status, 400)
+  assert.equal((await call('admin/ai', { method: 'POST', cookie: staff, body: {
+    action: 'save', config: { ...settingsBefore, review_model: '@cf/qwen/qwen3-30b-a3b-fp8' },
+  } })).status, 409)
+  assert.deepEqual((await (await call('admin/ai', { cookie: staff })).json()).config, settingsBefore)
+  const availableModels = (await (await call('admin/ai', { cookie: staff })).json()).models
+  const settingsAfter = {
+    daily_count: 6,
+    generation_model: availableModels.generation[0],
+    review_model: availableModels.review[0],
+  }
+  assert.equal((await call('admin/ai', { method: 'POST', cookie: staff, body: {
+    action: 'save', config: settingsAfter,
+  } })).status, 200)
+  assert.deepEqual((await (await call('admin/ai', { cookie: staff })).json()).config, settingsAfter)
 
   const reported = await call(`posts/${id}/report`, {
     method: 'POST', cookie: reader, body: { reason: 'copyright', token: 'report-fixture' },

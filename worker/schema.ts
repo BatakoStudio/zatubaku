@@ -269,25 +269,3 @@ export const aiUsage = sqliteTable('ai_usage', {
 export const aiReviewTicks = sqliteTable('ai_review_ticks', {
   slot: integer('slot').primaryKey(),
 })
-
-
-export const aiModelChecks = sqliteTable('ai_model_checks', {
-  model: text('model').notNull(),
-  purpose: text('purpose', { enum: ['generation', 'review'] }).notNull(),
-  version: text('version').notNull(),
-  passedAt: integer('passed_at').notNull(),
-}, t => [
-  primaryKey({ columns: [t.model, t.purpose, t.version] }),
-  check('ai_model_check_purpose', sql`${t.purpose} in ('generation', 'review')`),
-])
-
-
-export const aiModelCheckSchedule = sqliteTable('ai_model_check_schedule', {
-  model: text('model').notNull(),
-  purpose: text('purpose', { enum: ['generation', 'review'] }).notNull(),
-  version: text('version').notNull(),
-  nextCheckAt: integer('next_check_at').notNull(),
-}, t => [
-  primaryKey({ columns: [t.model, t.purpose, t.version] }),
-  check('ai_model_check_schedule_purpose', sql`${t.purpose} in ('generation', 'review')`),
-])

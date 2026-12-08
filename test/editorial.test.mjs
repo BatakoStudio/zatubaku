@@ -192,6 +192,15 @@ test('only the development-approved model is offered for either purpose', () => 
   assert.deepEqual(selectableModels.review, [models[1]])
 })
 
+test('obsolete model-check state tables are removed by migrations', () => {
+  const f = fixture()
+  assert.deepEqual(f.sqlite.prepare(`
+    SELECT name FROM sqlite_master
+    WHERE type = 'table' AND name IN ('ai_model_checks', 'ai_model_check_schedule')
+    ORDER BY name
+  `).all(), [])
+})
+
 test('manual generation works while automatic generation is off and shares the daily limit', async () => {
   const f = fixture()
   const now = Date.now()

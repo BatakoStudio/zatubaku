@@ -9,7 +9,7 @@ import { cardFields, publicFields, visible } from './access'
 import { authEnabled, createAuth, enabled, getOrigin, googleEnabled, type Bindings } from './auth'
 import { acceptInquiry, inquiriesEnabled, maintainInquiries, notifySubmission } from './inquiries'
 import { dispatchReviews, editorialTick, generateOnDemand, providerLimitReached } from './editorial'
-import { modelSchema, selectableModels, reviewPromptVersion, utcDay, dayMs } from './ai-models'
+import { modelSchema, models as candidateModels, probeModel, selectableModels, reviewPromptVersion, utcDay, dayMs } from './ai-models'
 export { ArticleGenerationWorkflow, ArticleReviewWorkflow } from './editorial-workflows'
 import { mailEnabled, sendMail } from './mail'
 import { cleanRegistration, registrationCookie, registrationGrant, registrationMailLimit, releaseRegistration, sendRegistrationCode, verifyRegistrationCode, type EmailPurpose } from './registration'
@@ -559,7 +559,7 @@ app.get('/api/admin/ai', async c => {
   await requireAdmin(c)
   const day = utcDay()
   const [config, counts, usage] = await c.env.DB.batch([
-    c.env.DB.prepare('SELECT * FROM ai_settings WHERE id = 1'),
+    c.env.DB.prepare('SELECT daily_count, generation_model, review_model FROM ai_settings WHERE id = 1'),
     c.env.DB.prepare(`
       SELECT (SELECT count(*) FROM ai_generations WHERE day = ?1) attempts,
         (SELECT count(*) FROM ai_generations WHERE day = ?1 AND state = 'generated') generated,
@@ -570,24 +570,44 @@ app.get('/api/admin/ai', async c => {
     `).bind(day, day * dayMs),
     c.env.DB.prepare(`SELECT count(*) calls, coalesce(sum(neurons),0) neurons FROM ai_usage WHERE day = ? AND kind != 'provider_budget'`).bind(day),
   ])
-  return c.json({ config: config.results[0], counts: counts.results[0], usage: usage.results[0], models: selectableModels })
+  return c.json({
+    config: config.results[0], counts: counts.results[0], usage: usage.results[0],
+    models: selectableModels,
+    candidates: { generation: candidateModels, review: candidateModels },
+  })
+})
+
+app.post('/api/admin/ai/probe', async c => {
+  await requireAdmin(c)
+  const { model, purpose } = await input(c, z.strictObject({
+    model: modelSchema,
+    purpose: z.enum(['generation', 'review']),
+  }))
+  return c.json({ result: await probeModel(c.env, model, purpose) })
 })
 
 app.post('/api/admin/ai', async c => {
   const admin = await requireAdmin(c)
-  const change = await input(c, z.discriminatedUnion('action', [
-    z.object({ action: z.literal('count'), count: z.number().int().min(0).max(24) }),
-    z.object({ action: z.literal('save_model'), purpose: z.enum(['generation','review']), model: modelSchema }),
-  ]))
-  if (change.action === 'save_model' && !selectableModels[change.purpose].some(model => model === change.model)) {
-    throw new HTTPException(409, { message: 'この用途に対応するモデルを選んでください。' })
+  const { config } = await input(c, z.strictObject({
+    action: z.literal('save'),
+    config: z.strictObject({
+      daily_count: z.number().int().min(0).max(24),
+      generation_model: modelSchema,
+      review_model: modelSchema,
+    }),
+  }))
+  if (!selectableModels.generation.some(model => model === config.generation_model)
+    || !selectableModels.review.some(model => model === config.review_model)) {
+    throw new HTTPException(409, { message: '選択できないモデルが含まれています。' })
   }
-  const column = change.action === 'count' ? 'daily_count' : change.purpose === 'generation' ? 'generation_model' : 'review_model'
-  const value = change.action === 'count' ? change.count : change.model
   await c.env.DB.batch([
-    c.env.DB.prepare(`UPDATE ai_settings SET ${column} = ? WHERE id = 1`).bind(value),
+    c.env.DB.prepare(`
+      UPDATE ai_settings
+      SET daily_count = ?, generation_model = ?, review_model = ?
+      WHERE id = 1
+    `).bind(config.daily_count, config.generation_model, config.review_model),
     c.env.DB.prepare('INSERT INTO audit VALUES (?, ?, ?, ?, ?)').bind(
-      crypto.randomUUID(), admin.id, 'ai_setting:' + column, String(value), Date.now()),
+      crypto.randomUUID(), admin.id, 'ai_setting:config', JSON.stringify(config), Date.now()),
   ])
   return c.json({ ok: true })
 })

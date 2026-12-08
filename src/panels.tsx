@@ -617,24 +617,72 @@ type AiData = {
   counts: Record<'attempts' | 'generated' | 'published' | 'rejected' | 'pending' | 'errors', number>
   usage: { calls: number; neurons: number }
   models: Record<'generation' | 'review', string[]>
+  candidates: Record<'generation' | 'review', string[]>
 }
+
+type AiPurpose = 'generation' | 'review'
 
 function AiOperations({ onRun }: { onRun: () => Promise<void> }) {
   const [data, setData] = useState<AiData>()
+  const [settings, setSettings] = useState<AiData['config']>()
+  const [probeModels, setProbeModels] = useState<Record<AiPurpose, string>>({ generation: '', review: '' })
+  const [probeResult, setProbeResult] = useState<{ purpose: AiPurpose; result: string } | null>(null)
   const action = useAction()
-  async function load() { setData(await api<AiData>('admin/ai')) }
-  useEffect(() => { void action.run(load) }, [])
-  function change(payload: unknown, success: string) {
-    void action.run(async () => {
-      await api('admin/ai', 'POST', payload)
-      await load()
-    }, success)
+  async function load() {
+    const result = await api<AiData>('admin/ai')
+    setData(result)
+    setSettings(current => current ?? result.config)
+    setProbeModels(current => ({
+      generation: current.generation || result.config.generation_model,
+      review: current.review || result.config.review_model,
+    }))
   }
+  useEffect(() => { void action.run(load) }, [])
   function run(task: 'generation' | 'review') {
     void action.run(async () => {
       await api('admin/ai/run', 'POST', { task })
       await Promise.all([load(), onRun()])
     }, task === 'generation' ? 'AI生成を1件受け付けました。' : '審査待ちの処理を開始しました。')
+  }
+  const settingsChanged = Boolean(data && settings && (
+    settings.daily_count !== data.config.daily_count
+      || settings.generation_model !== data.config.generation_model
+      || settings.review_model !== data.config.review_model
+  ))
+  function saveSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!settings) return
+    void action.run(async () => {
+      await api('admin/ai', 'POST', { action: 'save', config: settings })
+      setData(current => current ? { ...current, config: settings } : current)
+    }, 'AI運用設定を保存しました。')
+  }
+  function probeModel(purpose: AiPurpose) {
+    const model = probeModels[purpose]
+    if (!model) return
+    setProbeResult(null)
+    void action.run(async () => {
+      const { result } = await api<{ result: string }>('admin/ai/probe', 'POST', { model, purpose })
+      setProbeResult({ purpose, result })
+    })
+  }
+  function probeMessage(result: string) {
+    const messages: Record<string, string> = {
+      passed: '検証成功。応答と出力形式を確認しました。',
+      binding_unavailable: 'Workers AIバインディングがありません。',
+      unavailable: '検証枠がありません。AI使用量上限や優先処理をご確認ください。',
+      unexpected_decision: 'テスト審査が合格判定になりませんでした。',
+      invalid_fields: 'モデルの出力が必要な項目を満たしていません。',
+      invalid_json: 'モデルの応答をJSONとして読み取れませんでした。',
+      empty_response: 'モデルから有効な応答がありませんでした。',
+      truncated_response: 'モデルの応答が途中で切れました。',
+      model_unavailable: 'モデルが利用できないか、リクエストに対応していません。',
+      provider_budget: 'Workers AIの利用上限に達しました。',
+      provider_timeout: 'Workers AIがタイムアウトしました。',
+      provider_busy: 'Workers AIが混雑しています。',
+      model_response_or_request_failed: 'モデルの応答またはリクエストの検証に失敗しました。',
+    }
+    return messages[result] ?? `検証に失敗しました（${result}）。`
   }
   return <div className="panel form admin-panel">
     <h2>AI運用</h2>
@@ -648,33 +696,57 @@ function AiOperations({ onRun }: { onRun: () => Promise<void> }) {
     {data && <>
       <p className="fine">本日（UTC） · 生成試行 {data.counts.attempts} / {data.config.daily_count} · 生成成功 {data.counts.generated} · 公開 {data.counts.published} · 不合格 {data.counts.rejected} · 審査待ち・審査中 {data.counts.pending} · 審査エラー {data.counts.errors}</p>
       <p className="fine">AI使用量（推定） · {data.usage.calls}回 · {data.usage.neurons} Neurons</p>
-      <form className="form admin-row" key={data.config.daily_count} onSubmit={event => {
-        event.preventDefault()
-        change({ action: 'count', count: Number(new FormData(event.currentTarget).get('count')) }, '生成件数を保存しました。')
-      }}>
-        <label>1日の生成試行件数<input name="count" type="number" min={0} max={24} defaultValue={data.config.daily_count} required /></label>
-        <button className="button secondary" disabled={action.busy}>件数を保存</button>
-      </form>
-      {(['generation', 'review'] as const).map(purpose => {
-        const selected = purpose === 'generation' ? data.config.generation_model : data.config.review_model
-        const options = data.models[purpose]
-        const currentAvailable = options.includes(selected)
-        return <form className="form admin-row" key={purpose + selected + options.join(',')} onSubmit={event => {
-          event.preventDefault()
-          const model = new FormData(event.currentTarget).get('model')
-          if (model) change({ action: 'save_model', purpose, model }, 'モデルを保存しました。')
-        }}>
-          <label>{purpose === 'generation' ? '生成モデル' : '審査モデル'}<select name="model"
-            defaultValue={currentAvailable ? selected : ''} disabled={!options.length || action.busy} required>
-            {!currentAvailable && <option value="" disabled>{options.length ? '利用可能なモデルを選択' : '利用可能なモデルなし'}</option>}
-            {options.map(model => <option key={model}>{model}</option>)}
-          </select></label>
-          {!currentAvailable && <p className="fine">現在の設定 · {selected}（選択対象外）</p>}
-          <div className="detail-actions">
-            <button className="button primary" disabled={!options.length || action.busy}>保存</button>
+      {settings && <form className="form ai-settings" onSubmit={saveSettings}>
+        <div className="form">
+          <label>1日の生成試行件数<input name="count" type="number" min={0} max={24}
+            value={settings.daily_count} disabled={action.busy} required
+            onChange={event => setSettings({ ...settings, daily_count: Number(event.currentTarget.value) })} /></label>
+        </div>
+        {(['generation', 'review'] as const).map(purpose => {
+          const field = purpose === 'generation' ? 'generation_model' : 'review_model'
+          const selected = settings[field]
+          const options = data.models[purpose]
+          const currentAvailable = options.includes(selected)
+          return <div className="form" key={purpose}>
+            <label>{purpose === 'generation' ? '生成モデル' : '審査モデル'}<select name={field}
+              value={currentAvailable ? selected : ''} disabled={!options.length || action.busy} required
+              onChange={event => setSettings({ ...settings, [field]: event.currentTarget.value })}>
+              {!currentAvailable && <option value="" disabled>{options.length ? '利用可能なモデルを選択' : '利用可能なモデルなし'}</option>}
+              {options.map(model => <option key={model}>{model}</option>)}
+            </select></label>
+            {!currentAvailable && <p className="fine">現在の設定 · {selected}（選択対象外）</p>}
           </div>
-        </form>
-      })}
+        })}
+        <details className="ai-probe">
+          <summary><ChevronRight aria-hidden="true" size={17} /><span>モデルの手動検証</span></summary>
+          <div className="ai-probe-content">
+            <p className="fine">候補モデルにテストリクエストを送り、応答形式を確認します。</p>
+            <div className="ai-probe-grid">
+              {(['generation', 'review'] as const).map(purpose => (
+                <div className="ai-probe-row" key={purpose}>
+                  <label>{purpose === 'generation' ? '生成モデル' : '審査モデル'}
+                    <select value={probeModels[purpose]} disabled={!data.candidates[purpose].length || action.busy}
+                      onChange={event => {
+                        setProbeModels({ ...probeModels, [purpose]: event.currentTarget.value })
+                        setProbeResult(current => current?.purpose === purpose ? null : current)
+                      }}>
+                      {data.candidates[purpose].map(model => <option key={model} value={model}>{model}</option>)}
+                    </select>
+                  </label>
+                  <button className="button secondary ai-probe-button" type="button"
+                    disabled={!probeModels[purpose] || action.busy}
+                    onClick={() => probeModel(purpose)}>検証</button>
+                </div>
+              ))}
+            </div>
+            {probeResult && <p className="ai-probe-result fine" data-state={probeResult.result === 'passed' ? 'success' : 'error'}
+              role="status">{probeResult.purpose === 'generation' ? '生成モデル' : '審査モデル'}: {probeMessage(probeResult.result)}</p>}
+          </div>
+        </details>
+        <div className="detail-actions">
+          <button className="button primary" disabled={!settingsChanged || action.busy}>設定を保存</button>
+        </div>
+      </form>}
     </>}
   </div>
 }
