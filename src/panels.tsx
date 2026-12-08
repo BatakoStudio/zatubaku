@@ -827,14 +827,17 @@ export function AdminPanel() {
           }}>
             <option value="all">すべて</option>
             <optgroup label="公開状態">
+              <option value="publication_all">公開状態すべて</option>
               {['draft', 'public', 'hidden', 'deleted'].map(value =>
                 <option key={value} value={value}>{adminArticleStates[value]}</option>)}
             </optgroup>
             <optgroup label="審査状態">
+              <option value="review_all">審査状態すべて</option>
               {['queued', 'running', 'approved', 'rejected', 'held', 'failed'].map(value =>
                 <option key={value} value={value}>{adminArticleStates[value]}</option>)}
             </optgroup>
             <optgroup label="生成状態">
+              <option value="generation_all">生成状態すべて</option>
               {['generation_queued', 'generation_running', 'generation_failed', 'generation_skipped', 'generation_generated'].map(value =>
                 <option key={value} value={value}>{adminArticleStates[value]}</option>)}
             </optgroup>

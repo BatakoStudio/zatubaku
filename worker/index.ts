@@ -636,7 +636,8 @@ app.get('/api/admin', async c => {
   await requireAdmin(c)
   const offset = parse(z.coerce.number().int().min(0).max(100_000), c.req.query('offset') || '0')
   const kind = parse(z.enum(['all', 'ai', 'member', 'official']), c.req.query('kind') || 'all')
-  const state = parse(z.enum(['all', 'draft', 'public', 'hidden', 'deleted', 'queued', 'running',
+  const state = parse(z.enum(['all', 'publication_all', 'review_all', 'generation_all',
+    'draft', 'public', 'hidden', 'deleted', 'queued', 'running',
     'approved', 'rejected', 'held', 'failed', 'generation_queued', 'generation_running',
     'generation_failed', 'generation_skipped', 'generation_generated']), c.req.query('state') || 'all')
   const sort = parse(z.enum(['updated', 'newest', 'oldest']), c.req.query('sort') || 'updated')
@@ -670,7 +671,11 @@ app.get('/api/admin', async c => {
         FROM ai_generations g
         WHERE ?2 IN ('all', 'ai') AND g.post_id IS NULL
       )
-      SELECT * FROM articles WHERE ?3 = 'all' OR status = ?3 OR review_state = ?3 OR 'generation_' || generation_state = ?3
+      SELECT * FROM articles WHERE ?3 = 'all'
+        OR status = ?3 OR review_state = ?3 OR 'generation_' || generation_state = ?3
+        OR (?3 = 'publication_all' AND status IN ('draft', 'public', 'hidden', 'deleted'))
+        OR (?3 = 'review_all' AND review_state IN ('queued', 'running', 'approved', 'rejected', 'held', 'failed'))
+        OR (?3 = 'generation_all' AND generation_state IN ('queued', 'running', 'failed', 'skipped', 'generated'))
       ORDER BY ${order}, id LIMIT 31 OFFSET ?4
     `).bind(now, kind, state, articleOffset),
     c.env.DB.prepare('SELECT id, post_id, reason, active, created_at FROM reports ORDER BY created_at DESC, id LIMIT 31 OFFSET ?').bind(offset),

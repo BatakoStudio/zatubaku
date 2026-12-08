@@ -244,6 +244,20 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.equal((await call(`mine/${id}`, { method: 'PUT', cookie: writer, body: draftChange })).status, 200)
   assert.equal((await (await call(`posts/${id}`)).json()).body, draft.body)
   assert.equal(await DB.prepare("SELECT count(*) AS n FROM ai_reviews WHERE post_id = ?").bind(id).first('n'), 2)
+  const generationId = crypto.randomUUID()
+  await DB.prepare(`
+    INSERT INTO ai_generations (id, day, slot, model, review_model, prompt_version, state, created_at)
+    VALUES (?, ?, -999, 'model', 'model', 'fixture', 'queued', ?)
+  `).bind(generationId, Math.floor(Date.now() / 86_400_000), Date.now()).run()
+  async function groupedAdminIds(state) {
+    const response = await call(`admin?kind=all&state=${state}`, { cookie: staff })
+    assert.equal(response.status, 200)
+    return (await response.json()).posts.map(post => post.id)
+  }
+  assert.ok((await groupedAdminIds('publication_all')).includes(id))
+  assert.ok((await groupedAdminIds('review_all')).includes(id))
+  assert.ok((await groupedAdminIds('generation_all')).includes(generationId))
+  await DB.prepare('DELETE FROM ai_generations WHERE id = ?').bind(generationId).run()
   assert.equal((await call('admin/ai', { cookie: reader })).status, 403)
   assert.equal((await call('admin/ai/probe', { method: 'POST', cookie: reader,
     body: { model: '@cf/ibm-granite/granite-4.0-h-micro', purpose: 'review' } })).status, 403)
