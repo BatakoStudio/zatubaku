@@ -87,6 +87,32 @@ function Source({ url }: { url: string }) {
   </a>
 }
 
+function parsePostTags(value: string | null | undefined): string[] {
+  if (!value) return []
+  const tags: unknown = JSON.parse(value)
+  return Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === 'string') : []
+}
+
+function AdminPostTaxonomy({ category, tags }: { category: string | null; tags: string[] }) {
+  return <div className="admin-taxonomy">
+    <div className="admin-taxonomy-field">
+      <span className="admin-taxonomy-label">カテゴリ</span>
+      <span className="admin-category-chip">{category || '不明'}</span>
+    </div>
+    <div className="admin-taxonomy-field">
+      <span className="admin-taxonomy-label">タグ</span>
+      <span className="admin-tag-list">
+        {tags.length ? tags.map((tag, index) => <span className="admin-tag-chip" key={`${tag}-${index}`}>{tag}</span>)
+          : <span className="admin-taxonomy-empty">なし</span>}
+      </span>
+    </div>
+  </div>
+}
+
+function adminPostKindLabel(kind: string | null) {
+  return kind === 'member' ? 'ユーザー投稿' : kind === 'ai' ? 'AI生成' : kind === 'official' ? '公式コンテンツ' : '投稿なし'
+}
+
 
 type PostDetail = Post & { canReport: boolean; biteCounts: { named: number; anonymous: number } }
 
@@ -803,12 +829,14 @@ type AdminData = {
     has_article: number; review_state: string | null; review_reason: string | null; review_error: string | null;
     review_model: string | null; generation_model: string | null; generation_error: string | null;
     generation_state: string | null; created_at: number; activity_at: number;
-    review_title: string | null; review_body: string | null; review_source: string | null }[]
+    review_title: string | null; review_body: string | null; review_source: string | null
+    category: string; tags: string; review_category: string | null; review_tags: string | null }[]
   reports: {
     id: string; post_id: string; reason: keyof typeof reportReasons; active: number; created_at: number
     notified_at: number | null; notification_attempts: number
     post_title: string | null; post_body: string | null; post_kind: string | null
-    post_status: string | null; author_id: string | null; post_category: string | null; post_source: string | null
+    post_status: string | null; author_id: string | null; post_category: string | null
+    post_tags: string | null; post_source: string | null
   }[]
   claims: { id: string; post_link: string; email: string; details: string; created_at: number; notified_at: number | null; notification_attempts: number }[]
   inquiries: { id: string; email: string; subject: string; body: string; created_at: number; completed_at: number | null; notified_at: number | null; notification_attempts: number }[]
@@ -1053,49 +1081,95 @@ export function AdminPanel() {
             void action.run(() => load(offset, 0, postKind, postState, sort))
           }}><option value="updated">更新が新しい順</option><option value="newest">作成が新しい順</option><option value="oldest">作成が古い順</option></select></label>
         </div>
-        {!data.posts.length && <p className="fine">条件に一致するコンテンツや生成記録はありません。</p>}
-        {data.posts.map(post => <details className="admin-row admin-post" key={post.id}>
-          <summary>
-            <ChevronRight size={16} aria-hidden />
-            <span className="admin-post-heading">
-              <strong>{post.title || (post.has_article ? '取り下げられたコンテンツ' : 'コンテンツ未作成のAI生成記録')}</strong>
-              <span className="admin-post-meta">
-                <span className="admin-badge" data-status={post.status}>{adminArticleStates[post.status] ?? post.status}</span>
-                {post.kind === 'ai' && <span>AI生成</span>}
-                {post.review_state && <span className="admin-badge" data-status={post.review_state}>
-                  {adminArticleStates[post.review_state] ?? post.review_state}
-                </span>}
+        {!data.posts.length && <p className="admin-empty">条件に一致するコンテンツや生成記録はありません。</p>}
+        <div className="admin-case-list">
+          {data.posts.map(post => {
+            const postTags = parsePostTags(post.tags)
+            const reviewTags = parsePostTags(post.review_tags)
+            const reviewChanged = post.review_title !== post.title || post.review_body !== post.body ||
+              post.review_source !== post.source || post.review_category !== post.category ||
+              JSON.stringify(reviewTags) !== JSON.stringify(postTags)
+            return <details className="admin-case admin-post" key={post.id}>
+              <summary>
+                <ChevronRight size={17} aria-hidden />
+                <span className="admin-case-heading">
+                  <span className="admin-case-badges">
+                    <span className="admin-badge" data-status={post.status}>{adminArticleStates[post.status] ?? post.status}</span>
+                    {post.review_state && <span className="admin-badge" data-status={post.review_state}>
+                      {adminArticleStates[post.review_state] ?? post.review_state}
+                    </span>}
+                  </span>
+                  <strong>{post.title || (post.has_article ? '取り下げられたコンテンツ' : 'コンテンツ未作成のAI生成記録')}</strong>
+                  {!!post.has_article && <>
+                    <span className="admin-case-summary-copy">{post.body || '本文はありません。'}</span>
+                    <AdminPostTaxonomy category={post.category} tags={postTags} />
+                    <span className="admin-case-subtitle">投稿種別 · {adminPostKindLabel(post.kind)}</span>
+                  </>}
+                </span>
                 <time dateTime={new Date(post.activity_at).toISOString()}>{new Date(post.activity_at).toLocaleString('ja-JP')}</time>
-                {post.hide_at !== null && <span>公開期限 {new Date(post.hide_at).toLocaleString('ja-JP')}</span>}
-              </span>
-            </span>
-          </summary>
-          {!!post.has_article && <div>
-            <p className="article-body">{post.body}</p>{post.source && <Source url={post.source} />}
-          </div>}
-          {post.review_title && (post.review_title !== post.title || post.review_body !== post.body || post.review_source !== post.source) &&
-            <div className="admin-row">
-              <h3>審査に提出された内容</h3>
-              <strong>{post.review_title}</strong>
-              <p className="article-body">{post.review_body}</p>
-              {post.review_source && <Source url={post.review_source} />}
-            </div>}
-          <div className="admin-record fine">
-            {post.generation_model && <span>生成モデル {post.generation_model}</span>}
-            {post.generation_error && <span>生成エラー · {post.generation_error}</span>}
-            {post.review_model && <span>審査モデル {post.review_model}</span>}
-            {post.review_reason && <span>{post.review_reason}</span>}
-            {post.review_error && <span>審査エラー · {post.review_error}</span>}
-          </div>
-          {!!post.has_article && <div className="detail-actions">
-            <button className="button secondary" disabled={action.busy || post.status === 'deleted'} onClick={() => change('hide', post.id)}>非公開</button>
-            <button className="button secondary" disabled={action.busy || post.status === 'deleted' || (!post.can_publish && !(post.kind === 'ai' && post.status === 'draft' && !post.has_review))}
-              onClick={() => change('publish', post.id)}>{!post.can_publish ? '審査に提出' : post.status === 'draft' ? '公開' : '再公開・通報を解除'}</button>
-            <button className="button danger" disabled={action.busy || post.status === 'deleted'} onClick={() => setConfirmation({
-              action: 'delete', id: post.id, text: 'この投稿を削除しますか？',
-            })}>削除</button>
-          </div>}
-        </details>)}
+              </summary>
+              <div className="admin-case-content">
+                {!!post.has_article && <div className="admin-field-grid">
+                  <div className="admin-field">
+                    <span className="admin-case-label">タイトル</span>
+                    <p className="admin-case-copy">{post.title || 'タイトルはありません。'}</p>
+                  </div>
+                  <div className="admin-field admin-field-wide">
+                    <span className="admin-case-label">本文</span>
+                    <p className="admin-case-copy">{post.body || '本文はありません。'}</p>
+                  </div>
+                  <div className="admin-field admin-field-wide">
+                    <AdminPostTaxonomy category={post.category} tags={postTags} />
+                  </div>
+                  <div className="admin-field admin-field-wide">
+                    <span className="admin-case-label">情報源</span>
+                    {post.source
+                      ? <p><a className="text-link admin-case-url" href={post.source} rel="noopener noreferrer" target="_blank">{post.source}</a></p>
+                      : <p className="admin-case-subtitle">情報源はありません。</p>}
+                  </div>
+                </div>}
+                {post.review_title && reviewChanged && <section className="admin-case-review">
+                  <h3>審査に提出された内容</h3>
+                  <div className="admin-field-grid">
+                    <div className="admin-field">
+                      <span className="admin-case-label">タイトル</span>
+                      <p className="admin-case-copy">{post.review_title}</p>
+                    </div>
+                    <div className="admin-field admin-field-wide">
+                      <span className="admin-case-label">本文</span>
+                      <p className="admin-case-copy">{post.review_body}</p>
+                    </div>
+                    <div className="admin-field admin-field-wide">
+                      <AdminPostTaxonomy category={post.review_category} tags={reviewTags} />
+                    </div>
+                    <div className="admin-field admin-field-wide">
+                      <span className="admin-case-label">情報源</span>
+                      {post.review_source
+                        ? <p><a className="text-link admin-case-url" href={post.review_source} rel="noopener noreferrer" target="_blank">{post.review_source}</a></p>
+                        : <p className="admin-case-subtitle">情報源はありません。</p>}
+                    </div>
+                  </div>
+                </section>}
+                <div className="admin-case-meta">
+                  {post.hide_at !== null && <span>公開期限 <strong>{new Date(post.hide_at).toLocaleString('ja-JP')}</strong></span>}
+                  {post.generation_model && <span>生成モデル <strong>{post.generation_model}</strong></span>}
+                  {post.generation_error && <span>生成エラー <strong>{post.generation_error}</strong></span>}
+                  {post.review_model && <span>審査モデル <strong>{post.review_model}</strong></span>}
+                  {post.review_reason && <span>{post.review_reason}</span>}
+                  {post.review_error && <span>審査エラー <strong>{post.review_error}</strong></span>}
+                </div>
+                {!!post.has_article && <div className="admin-case-actions">
+                  <button className="button secondary" disabled={action.busy || post.status === 'deleted'} onClick={() => change('hide', post.id)}>非公開</button>
+                  <button className="button secondary" disabled={action.busy || post.status === 'deleted' || (!post.can_publish && !(post.kind === 'ai' && post.status === 'draft' && !post.has_review))}
+                    onClick={() => change('publish', post.id)}>{!post.can_publish ? '審査に提出' : post.status === 'draft' ? '公開' : '再公開・通報を解除'}</button>
+                  <button className="button danger" disabled={action.busy || post.status === 'deleted'} onClick={() => setConfirmation({
+                    action: 'delete', id: post.id, text: 'この投稿を削除しますか？',
+                  })}>削除</button>
+                </div>}
+              </div>
+            </details>
+          })}
+        </div>
         {(articleOffset > 0 || data.articleNext !== null) && <div className="detail-actions admin-pagination">
           {articleOffset > 0 && <button className="button secondary" disabled={action.busy}
             onClick={() => void action.run(() => load(offset, Math.max(0, articleOffset - 30)))}>前の記事</button>}
@@ -1108,11 +1182,14 @@ export function AdminPanel() {
         {!data.reports.length && <p className="admin-empty">通報はありません。</p>}
         <div className="admin-case-list">
           {data.reports.map(report => {
+            const postTags = parsePostTags(report.post_tags)
             const notificationStatus = report.notified_at !== null
-              ? { label: 'メール通知済み', status: 'public' }
-              : report.notification_attempts >= 5 || report.created_at <= Date.now() - 23 * 3_600_000
-                ? { label: 'メール通知停止', status: 'failed' }
-                : { label: 'メール通知待ち', status: 'queued' }
+              ? { label: 'メール通知済み', status: 'public', description: '管理者へのメール通知は送信済みです。' }
+              : report.notification_attempts >= 5
+                ? { label: '自動再送停止', status: 'failed', description: 'メール送信が5回失敗したため、自動再送を停止しました。' }
+                : report.created_at <= Date.now() - 23 * 3_600_000
+                  ? { label: '自動再送停止', status: 'failed', description: '受付から23時間を過ぎたため、自動通知の対象外です。' }
+                  : { label: 'メール通知待ち', status: 'queued', description: '管理者へのメール通知を再試行中です。' }
             return <details className="admin-case" key={report.id}>
               <summary>
                 <ChevronRight size={17} aria-hidden />
@@ -1122,21 +1199,34 @@ export function AdminPanel() {
                       {report.active ? '未対応' : '対応済み'}
                     </span>
                     <span className="admin-badge" data-status="queued">{reportReasons[report.reason]}</span>
+                    <span className="admin-badge" data-status={notificationStatus.status} title={notificationStatus.description}>
+                      {notificationStatus.label}
+                    </span>
                   </span>
                   <strong>{report.post_title || '対象の投稿を特定できません'}</strong>
-                  <span className="admin-case-subtitle">
-                    {report.post_category ?? 'カテゴリ不明'} · {report.post_kind === 'member' ? 'ユーザー投稿'
-                      : report.post_kind === 'ai' ? 'AI生成' : report.post_kind === 'official' ? '公式コンテンツ' : '投稿なし'}
-                  </span>
+                  <span className="admin-case-summary-copy">{report.post_body || '本文はありません。'}</span>
+                  <AdminPostTaxonomy category={report.post_category} tags={postTags} />
+                  <span className="admin-case-subtitle">投稿種別 · {adminPostKindLabel(report.post_kind)}</span>
                 </span>
                 <time dateTime={new Date(report.created_at).toISOString()}>
                   {new Date(report.created_at).toLocaleString('ja-JP')}
                 </time>
               </summary>
               <div className="admin-case-content">
-                <div>
-                  <span className="admin-case-label">対象の投稿内容</span>
-                  <p className="admin-case-copy">{report.post_body || '本文はありません。'}</p>
+                <div className="admin-field-grid">
+                  <div className="admin-field admin-field-wide">
+                    <span className="admin-case-label">対象の投稿内容</span>
+                    <p className="admin-case-copy">{report.post_body || '本文はありません。'}</p>
+                  </div>
+                  <div className="admin-field admin-field-wide">
+                    <AdminPostTaxonomy category={report.post_category} tags={postTags} />
+                  </div>
+                  <div className="admin-field admin-field-wide">
+                    <span className="admin-case-label">情報源</span>
+                    {report.post_source
+                      ? <p><a className="text-link admin-case-url" href={report.post_source} rel="noopener noreferrer" target="_blank">{report.post_source}</a></p>
+                      : <p className="admin-case-subtitle">情報源はありません。</p>}
+                  </div>
                 </div>
                 <div className="admin-case-meta">
                   <span>投稿状態 <strong>{report.post_status ? adminArticleStates[report.post_status] ?? report.post_status : '投稿なし'}</strong></span>
@@ -1144,9 +1234,7 @@ export function AdminPanel() {
                   {report.author_id && <span>投稿者ID <code>{report.author_id}</code></span>}
                   <span>通報ID <code>{report.id}</code></span>
                 </div>
-                {report.post_source && <Source url={report.post_source} />}
                 <div className="admin-case-actions">
-                  <span className="admin-badge" data-status={notificationStatus.status}>{notificationStatus.label}</span>
                   <button className="button secondary" onClick={() => change('dismiss', report.id)} disabled={action.busy || !report.active}>
                     {report.active ? '通報を却下' : '対応済み'}
                   </button>
@@ -1162,17 +1250,21 @@ export function AdminPanel() {
         <div className="admin-case-list">
           {data.claims.map(claim => {
             const notificationStatus = claim.notified_at !== null
-              ? { label: 'メール通知済み', status: 'public' }
-              : claim.notification_attempts >= 5 || claim.created_at <= Date.now() - 23 * 3_600_000
-                ? { label: 'メール通知停止', status: 'failed' }
-                : { label: 'メール通知待ち', status: 'queued' }
+              ? { label: 'メール通知済み', status: 'public', description: '管理者へのメール通知は送信済みです。' }
+              : claim.notification_attempts >= 5
+                ? { label: '自動再送停止', status: 'failed', description: 'メール送信が5回失敗したため、自動再送を停止しました。' }
+                : claim.created_at <= Date.now() - 23 * 3_600_000
+                  ? { label: '自動再送停止', status: 'failed', description: '受付から23時間を過ぎたため、自動通知の対象外です。' }
+                  : { label: 'メール通知待ち', status: 'queued', description: '管理者へのメール通知を再試行中です。' }
             return <details className="admin-case" key={claim.id}>
               <summary>
                 <ChevronRight size={17} aria-hidden />
                 <span className="admin-case-heading">
                   <span className="admin-case-badges">
                     <span className="admin-badge" data-status="rejected">未対応</span>
-                    <span className="admin-badge" data-status={notificationStatus.status}>{notificationStatus.label}</span>
+                    <span className="admin-badge" data-status={notificationStatus.status} title={notificationStatus.description}>
+                      {notificationStatus.label}
+                    </span>
                   </span>
                   <strong className="admin-case-summary-copy">{claim.details}</strong>
                   <span className="admin-case-subtitle">{claim.email}</span>
@@ -1205,35 +1297,68 @@ export function AdminPanel() {
       </div>
       <div className="panel form admin-panel">
         <h2>お問い合わせ</h2>
-        {!data.inquiries.length && <p className="fine">お問い合わせはありません。</p>}
-        {data.inquiries.map(inquiry => <details className="admin-row admin-post" key={inquiry.id}>
-          <summary>
-            <ChevronRight size={16} aria-hidden />
-            <span className="admin-post-heading">
-              <strong>{inquiry.subject}</strong>
-              <span className="admin-post-meta">
-                <span>{inquiry.completed_at === null ? '未対応' : '対応済み'}</span>
-                <time dateTime={new Date(inquiry.created_at).toISOString()}>{new Date(inquiry.created_at).toLocaleString('ja-JP')}</time>
-                <span>{inquiry.notified_at !== null ? '通知済み' : inquiry.notification_attempts >= 5 || inquiry.created_at <= Date.now() - 23 * 3_600_000 ? '通知失敗' : '通知待ち'}</span>
-              </span>
-            </span>
-          </summary>
-          <div className="admin-record">
-            <p className="fine">受付番号 {inquiry.id}</p>
-            <a className="text-link" href={`mailto:${inquiry.email}`}>{inquiry.email}</a>
-            <p className="article-body">{inquiry.body}</p>
-            {inquiry.completed_at !== null && <p className="fine">対応完了 {new Date(inquiry.completed_at).toLocaleString('ja-JP')}</p>}
-            <div className="detail-actions">
-              <button className="button secondary" disabled={action.busy}
-                onClick={() => change(inquiry.completed_at === null ? 'complete_inquiry' : 'reopen_inquiry', inquiry.id)}>
-                {inquiry.completed_at === null ? '対応済みにする' : '未対応に戻す'}
-              </button>
-              {inquiry.completed_at !== null && <button className="button danger" disabled={action.busy} onClick={() => setConfirmation({
-                action: 'delete_inquiry', id: inquiry.id, text: '対応済みのお問い合わせと返信先を削除しますか？',
-              })}>削除</button>}
-            </div>
-          </div>
-        </details>)}
+        {!data.inquiries.length && <p className="admin-empty">お問い合わせはありません。</p>}
+        <div className="admin-case-list">
+          {data.inquiries.map(inquiry => {
+            const notificationStatus = inquiry.notified_at !== null
+              ? { label: 'メール通知済み', status: 'public', description: '管理者へのメール通知は送信済みです。' }
+              : inquiry.notification_attempts >= 5
+                ? { label: '自動再送停止', status: 'failed', description: 'メール送信が5回失敗したため、自動再送を停止しました。' }
+                : inquiry.created_at <= Date.now() - 23 * 3_600_000
+                  ? { label: '自動再送停止', status: 'failed', description: '受付から23時間を過ぎたため、自動通知の対象外です。' }
+                  : { label: 'メール通知待ち', status: 'queued', description: '管理者へのメール通知を再試行中です。' }
+            return <details className="admin-case" key={inquiry.id}>
+              <summary>
+                <ChevronRight size={17} aria-hidden />
+                <span className="admin-case-heading">
+                  <span className="admin-case-badges">
+                    <span className="admin-badge" data-status={inquiry.completed_at === null ? 'rejected' : 'held'}>
+                      {inquiry.completed_at === null ? '未対応' : '対応済み'}
+                    </span>
+                    <span className="admin-badge" data-status={notificationStatus.status} title={notificationStatus.description}>
+                      {notificationStatus.label}
+                    </span>
+                  </span>
+                  <strong>{inquiry.subject}</strong>
+                  <span className="admin-case-summary-copy">{inquiry.body}</span>
+                  <span className="admin-case-subtitle">{inquiry.email}</span>
+                </span>
+                <time dateTime={new Date(inquiry.created_at).toISOString()}>
+                  {new Date(inquiry.created_at).toLocaleString('ja-JP')}
+                </time>
+              </summary>
+              <div className="admin-case-content">
+                <div className="admin-field-grid">
+                  <div className="admin-field">
+                    <span className="admin-case-label">件名</span>
+                    <p className="admin-case-copy">{inquiry.subject}</p>
+                  </div>
+                  <div className="admin-field admin-field-wide">
+                    <span className="admin-case-label">お問い合わせ内容</span>
+                    <p className="admin-case-copy">{inquiry.body}</p>
+                  </div>
+                  <div className="admin-field">
+                    <span className="admin-case-label">返信先</span>
+                    <p><a className="text-link" href={`mailto:${inquiry.email}`}>{inquiry.email}</a></p>
+                  </div>
+                </div>
+                <div className="admin-case-meta">
+                  <span>受付番号 <code>{inquiry.id}</code></span>
+                  {inquiry.completed_at !== null && <span>対応完了 <strong>{new Date(inquiry.completed_at).toLocaleString('ja-JP')}</strong></span>}
+                </div>
+                <div className="admin-case-actions">
+                  <button className="button secondary" disabled={action.busy}
+                    onClick={() => change(inquiry.completed_at === null ? 'complete_inquiry' : 'reopen_inquiry', inquiry.id)}>
+                    {inquiry.completed_at === null ? '対応済みにする' : '未対応に戻す'}
+                  </button>
+                  {inquiry.completed_at !== null && <button className="button danger" disabled={action.busy} onClick={() => setConfirmation({
+                    action: 'delete_inquiry', id: inquiry.id, text: '対応済みのお問い合わせと返信先を削除しますか？',
+                  })}>削除</button>}
+                </div>
+              </div>
+            </details>
+          })}
+        </div>
       </div>
       {(offset > 0 || data.next !== null) && <div className="detail-actions admin-pagination">
         {offset > 0 && <button className="button secondary" disabled={action.busy} onClick={() => void action.run(() => load(Math.max(0, offset - 30)))}>前のページ</button>}

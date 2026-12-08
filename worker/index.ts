@@ -732,7 +732,10 @@ app.get('/api/admin', async c => {
           1 AS has_article,
           CASE WHEN r.kind = 'member' AND r.version = p.content_version THEN json_extract(r.payload, '$.title') END AS review_title,
           CASE WHEN r.kind = 'member' AND r.version = p.content_version THEN json_extract(r.payload, '$.body') END AS review_body,
-          CASE WHEN r.kind = 'member' AND r.version = p.content_version THEN json_extract(r.payload, '$.source') END AS review_source
+          CASE WHEN r.kind = 'member' AND r.version = p.content_version THEN json_extract(r.payload, '$.source') END AS review_source,
+          p.category, p.tags,
+          CASE WHEN r.kind = 'member' AND r.version = p.content_version THEN json_extract(r.payload, '$.category') END AS review_category,
+          CASE WHEN r.kind = 'member' AND r.version = p.content_version THEN json_extract(r.payload, '$.tags') END AS review_tags
         FROM posts p
         LEFT JOIN ai_reviews r ON r.id = (
           SELECT id FROM ai_reviews WHERE post_id = p.id AND state != 'superseded'
@@ -742,7 +745,8 @@ app.get('/api/admin', async c => {
         WHERE ?2 = 'all' OR p.kind = ?2
         UNION ALL
         SELECT g.id, '', '', '', 'ai', NULL, NULL, 'generation_' || g.state,
-          0, 0, NULL, NULL, NULL, NULL, g.model, g.error, g.state, g.created_at, g.created_at, 0, NULL, NULL, NULL
+          0, 0, NULL, NULL, NULL, NULL, g.model, g.error, g.state, g.created_at, g.created_at, 0, NULL, NULL, NULL,
+          '', '[]', NULL, NULL
         FROM ai_generations g
         WHERE ?2 IN ('all', 'ai') AND g.post_id IS NULL
       )
@@ -756,7 +760,7 @@ app.get('/api/admin', async c => {
     c.env.DB.prepare(`
       SELECT r.id, r.post_id, r.reason, r.active, r.created_at, r.notified_at, r.notification_attempts,
         p.title AS post_title, p.body AS post_body, p.kind AS post_kind, p.status AS post_status,
-        p.author_id, p.category AS post_category, p.source AS post_source
+        p.author_id, p.category AS post_category, p.tags AS post_tags, p.source AS post_source
       FROM reports r LEFT JOIN posts p ON p.id = r.post_id
       ORDER BY r.created_at DESC, r.id LIMIT 31 OFFSET ?
     `).bind(offset),

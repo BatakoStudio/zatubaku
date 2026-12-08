@@ -501,6 +501,9 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.deepEqual(aiOnly.posts.map(post => post.id), [oldAiDraft])
   const humanOnly = await (await call('admin?kind=member', { cookie: staff })).json()
   assert.ok(humanOnly.posts.every(post => post.kind === 'member'))
+  const managedPost = humanOnly.posts.find(post => post.id === id)
+  assert.equal(managedPost.category, draft.category)
+  assert.equal(managedPost.tags, JSON.stringify(draft.tags))
 
   const claim = { postLink: origin + '/#post/' + id, email: 'sender@example.invalid', details: '権利侵害の申出を検証するための本文です。' }
   assert.equal((await call('rights', { method: 'POST', body: { ...claim, token: 'report-fixture' } })).status, 403)
@@ -514,6 +517,9 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   assert.equal(reportedPost.reason, 'copyright')
   assert.equal(reportedPost.post_title, draft.title)
   assert.equal(reportedPost.post_body, draft.body)
+  assert.equal(reportedPost.post_category, draft.category)
+  assert.equal(reportedPost.post_tags, JSON.stringify(draft.tags))
+  assert.equal(reportedPost.post_source, draft.source)
   assert.equal(reportedPost.author_id, 'writer-fixture')
 
   await t.test('Google creates and signs into verified users and rejects unverified addresses and email-only linkage', async () => {
