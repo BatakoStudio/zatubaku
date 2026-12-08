@@ -242,13 +242,22 @@ test('the built Worker enforces access, moderation visibility, and contact form 
   await DB.prepare('UPDATE ai_reviews SET created_at = created_at - 61000').run()
   assert.equal((await call(`mine/${id}`, { method: 'PUT', cookie: writer, body: draftChange })).status, 200)
   assert.equal((await call(`mine/${id}`, { method: 'PUT', cookie: writer, body: draftChange })).status, 200)
+  const correctedChange = { ...draftChange, body: '提出後に修正した内容です。', requestId: crypto.randomUUID() }
+  assert.equal((await call(`mine/${id}`, { method: 'PUT', cookie: writer, body: correctedChange })).status, 200)
   assert.equal((await (await call(`posts/${id}`)).json()).body, draft.body)
-  assert.equal(await DB.prepare("SELECT count(*) AS n FROM ai_reviews WHERE post_id = ?").bind(id).first('n'), 2)
+  assert.equal(await DB.prepare("SELECT count(*) AS n FROM ai_reviews WHERE post_id = ?").bind(id).first('n'), 3)
   const ownPost = await (await call('mine?offset=0', { cookie: writer })).json()
   const pendingPost = ownPost.items.find(post => post.id === id)
   assert.ok(pendingPost.review)
   assert.equal(pendingPost.review.state, 'queued')
-  assert.equal(pendingPost.review.payload.body, draftChange.body)
+  assert.equal(pendingPost.review.payload.body, correctedChange.body)
+  assert.equal(await DB.prepare("SELECT count(*) AS n FROM ai_reviews WHERE post_id = ? AND state = 'superseded'").bind(id).first('n'), 1)
+  const queuedReview = await DB.prepare("SELECT id FROM ai_reviews WHERE post_id = ? AND state = 'queued'").bind(id).first('id')
+  await DB.prepare("UPDATE ai_reviews SET state = 'running' WHERE id = ?").bind(queuedReview).run()
+  assert.equal((await call(`mine/${id}`, {
+    method: 'PUT', cookie: writer, body: { ...correctedChange, body: '審査中には更新できない内容です。', requestId: crypto.randomUUID() },
+  })).status, 409)
+  await DB.prepare("UPDATE ai_reviews SET state = 'queued' WHERE id = ?").bind(queuedReview).run()
   const generationId = crypto.randomUUID()
   await DB.prepare(`
     INSERT INTO ai_generations (id, day, slot, model, review_model, prompt_version, state, created_at)

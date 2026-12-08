@@ -116,6 +116,9 @@ app.onError((error, c) => {
   if (error instanceof HTTPException) return c.json({ error: error.message }, error.status)
   let cause: Error = error
   while (cause.cause instanceof Error && cause.cause !== cause) cause = cause.cause
+  if (cause.message.includes('review_in_progress')) {
+    return c.json({ error: '審査を実行中のため、内容を更新できません。審査完了後に再度お試しください。' }, 409)
+  }
   if (cause.message.includes('review_submission_limit')) return c.json({ error: '審査の提出上限に達しました。時間をおいてお試しください。' }, 429)
   if (cause.message.includes('post_daily_limit')) return c.json({ error: '本日の新規投稿上限に達しました。' }, 429)
   if (cause.message.includes('report_daily_limit')) return c.json({ error: '本日の通報上限に達しました。' }, 429)
@@ -467,7 +470,7 @@ app.put('/api/mine/:id', async c => {
       disclosure,
       c.env.DB.prepare(`
         UPDATE ai_reviews SET state = 'superseded', finished_at = ? WHERE post_id = ? AND kind = 'member'
-          AND state IN ('queued', 'running') AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND author_id = ? AND ${editablePost})
+          AND state = 'queued' AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND author_id = ? AND ${editablePost})
       `).bind(now, id, id, user.id),
       enqueueMemberReview(c, user.id, id, reviewId, data, now),
     ])
