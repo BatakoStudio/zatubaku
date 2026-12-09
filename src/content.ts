@@ -29,6 +29,7 @@ export interface Post extends Card {
 export interface OwnPost extends Post {
   status: 'draft' | 'public' | 'hidden' | 'deleted'
   hideAt: number | null
+  hiddenReason: string | null
   moderationReason: string | null
   review: { state: string; reason: string | null; payload: Pick<Post, 'title' | 'body' | 'category' | 'tags' | 'source'> } | null
   biteCounts: { named: number; anonymous: number }

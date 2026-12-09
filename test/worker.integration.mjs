@@ -1097,7 +1097,8 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     const seed = await readFile(new URL('../db/seeds/development_submissions.sql', import.meta.url), 'utf8')
     await DB.batch(seed.split(';').map(sql => sql.trim()).filter(Boolean).map(sql => DB.prepare(sql)))
     const expectedCounts = await DB.prepare(`
-      SELECT (SELECT count(*) FROM reports WHERE active = 1) AS reports,
+      SELECT (SELECT count(DISTINCT r.post_id) FROM reports r JOIN posts p ON p.id = r.post_id
+        WHERE r.active = 1 AND p.kind = 'member') AS reports,
         (SELECT count(*) FROM rights_claims WHERE completed_at IS NULL) AS claims,
         (SELECT count(*) FROM inquiries WHERE completed_at IS NULL) AS inquiries
     `).first()
@@ -1128,10 +1129,36 @@ test('the built Worker enforces access, moderation visibility, and contact form 
       assert.equal(new Set([...page[key], ...second[key]].map(row => row.id)).size, 60, section)
     }
     const pending = await (await call('admin?section=reports&reportHandling=needs_review', { cookie: staff })).json()
-    assert.ok(pending.reports.length && pending.reports.every(row => row.active === 1))
+    const queued = pending.reports.map(row => row.first_report_at)
+    assert.deepEqual(queued, [...queued].sort((a, b) => a - b))
+    const newest = await (await call('admin?section=reports&reportHandling=needs_review&reportSort=newest', { cookie: staff })).json()
+    const recent = newest.reports.map(row => row.created_at)
+    assert.deepEqual(recent, [...recent].sort((a, b) => b - a))
+    assert.notEqual(pending.reports[0].post_id, newest.reports[0].post_id)
+    assert.ok(pending.reports.length && pending.reports.every(row => row.active === row.report_count && row.active > 0))
+    const groups = 'admin?section=reports&reportHandling=needs_review&reportQueue='
+    const member = await (await call(groups + 'member', { cookie: staff })).json()
+    const editorial = await (await call(groups + 'editorial', { cookie: staff })).json()
+    assert.ok(member.reports.length && member.reports.every(row => row.post_kind === 'member'))
+    assert.ok(editorial.reports.length && editorial.reports.every(row => ['ai', 'official'].includes(row.post_kind)))
+    assert.ok(editorial.reports.some(row => row.post_kind === 'ai'))
+    assert.equal(member.reportQueueCounts.member, expectedCounts.reports)
+    assert.deepEqual(editorial.reportQueueCounts, member.reportQueueCounts)
+    assert.deepEqual(editorial.pendingCounts, expectedCounts)
+    assert.equal((await call(groups + 'invalid', { cookie: staff })).status, 400)
+    const archivedEditorial = await (await call(
+      'admin?section=reports&reportHandling=reviewed&reportQueue=editorial', { cookie: staff },
+    )).json()
+    assert.deepEqual(archivedEditorial.reportQueueCounts, member.reportQueueCounts)
+    const clearReport = id => call(`admin/moderation/reports/${id}/clear`, { method: 'POST', cookie: staff, body: {} })
+    assert.equal((await clearReport(editorial.reports[0].id)).status, 200)
+    const afterEditorial = await (await call('admin?section=accounts', { cookie: staff })).json()
+    assert.deepEqual(afterEditorial.pendingCounts, expectedCounts)
+    assert.equal(afterEditorial.reportQueueCounts.editorial, editorial.reportQueueCounts.editorial - 1)
     const claim = (await (await call('admin?section=claims', { cookie: staff })).json()).claims[0]
     const inquiry = await DB.prepare('SELECT id FROM inquiries WHERE completed_at IS NULL LIMIT 1').first('id')
-    for (const [action, id] of [['dismiss', pending.reports[0].id], ['close_claim', claim.id], ['complete_inquiry', inquiry]]) {
+    assert.equal((await clearReport(member.reports[0].id)).status, 200)
+    for (const [action, id] of [['close_claim', claim.id], ['complete_inquiry', inquiry]]) {
       assert.equal((await call('admin', { method: 'POST', cookie: staff, body: { action, id } })).status, 200, action)
     }
     const after = await (await call('admin?section=accounts', { cookie: staff })).json()
@@ -1165,6 +1192,397 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     assert.equal(reopened.pendingCounts.claims, expectedCounts.claims)
     assert.equal((await call('admin', reopen)).status, 404)
     assert.equal((await call('admin?section=invalid', { cookie: staff })).status, 400)
+    const samplePost = n => `4beac1b2-3b73-4e16-a3de-${String(410000 + n).padStart(12, '0')}`
+    const scenarios = await (await call('admin?section=reports&reportHandling=reviewed', { cookie: staff })).json()
+    for (const n of [4, 5, 12, 13]) {
+      const row = scenarios.reports.find(row => row.post_id === samplePost(n))
+      const [decision] = JSON.parse(row.undo_batches)
+      assert.equal(decision.outcome, 'accepted')
+      assert.equal(decision.willRepublish, Number(n === 4 || n === 5))
+      assert.equal(decision.willRevoke, Number(n === 12 || n === 13))
+    }
+    const multiple = await DB.prepare('SELECT id FROM reports WHERE post_id = ? LIMIT 1').bind(samplePost(2)).first('id')
+    const details = await (await call(`admin/moderation/reports/${multiple}`, { cookie: staff })).json()
+    assert.deepEqual(details.counts, { recent: 1, total: 2 })
+    const reopenedSampleId = await DB.prepare('SELECT id FROM reports WHERE post_id = ? LIMIT 1').bind(samplePost(10)).first('id')
+    const events = await (await call(`admin/moderation/reports/${reopenedSampleId}/decisions`, { cookie: staff })).json()
+    assert.deepEqual(events.items.map(item => item.kind), ['undone', 'accepted'])
+  })
+  await t.test('moderation notices, person-specific history and appeals', async () => {
+    const authorId = 'moderation-author-fixture'
+    const author = await createLocalUser(DB, secret, authorId)
+    const reporter = await createLocalUser(DB, secret, 'moderation-reporter-fixture')
+    const postId = crypto.randomUUID()
+    const now = Date.now()
+    await DB.prepare(`INSERT INTO posts
+      (id, author_id, kind, status, title, body, category, tags, source, fingerprint, reviewed_version, created_at, updated_at)
+      VALUES (?, ?, 'member', 'public', '通知テスト', '通報された本文です。', '科学', '[]', 'https://example.invalid', ?, 0, ?, ?)`)
+      .bind(postId, authorId, postId, now, now).run()
+    const numbers = async () => (await (await call('admin?section=reports&reportHandling=needs_review&reportSort=newest', { cookie: staff })).json())
+    const before = (await numbers()).pendingCounts.reports
+    for (const label of ['spam-a', 'spam-b']) {
+      const cookie = await createLocalUser(DB, secret, `moderation-${label}`)
+      tokens.set(label, 'report')
+      assert.equal((await call(`posts/${postId}/report`, {
+        method: 'POST', cookie, body: { reason: 'spam', token: label },
+      })).status, 201)
+    }
+    tokens.set('moderation-report-fixture', 'report')
+    const report = await call(`posts/${postId}/report`, {
+      method: 'POST', cookie: reporter, body: { reason: 'privacy', token: 'moderation-report-fixture' },
+    })
+    assert.equal(report.status, 201)
+    assert.equal((await call(`posts/${postId}`)).status, 404)
+    const grouped = await numbers()
+    assert.equal(grouped.pendingCounts.reports, before + 1)
+    const rows = grouped.reports.filter(row => row.post_id === postId)
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].active, 3)
+    assert.equal(rows[0].clear_will_restore, 1)
+    assert.deepEqual(JSON.parse(rows[0].reasons), { privacy: 1, spam: 2 })
+    const reportId = rows[0].id
+    const secondReportId = await DB.prepare('SELECT id FROM reports WHERE post_id = ? AND id != ?').bind(postId, reportId).first('id')
+    const ownerCases = async () => (await (await call('mine/moderation', { cookie: author })).json()).items
+    const first = (await ownerCases())[0]
+    assert.equal(first.state, 'pending')
+    assert.ok(first.auto_hidden_at)
+    assert.equal(first.confirmed_at, null)
+    assert.equal((await (await call('me', { cookie: author })).json()).user.moderationUnread, 1)
+    assert.deepEqual((await (await call('mine/moderation', { cookie: reader })).json()).items, [])
+    assert.equal((await call('mine/moderation')).status, 401)
+    const history = `admin/moderation/reports/${reportId}`
+    assert.equal((await call(history, { cookie: reader })).status, 403)
+    assert.equal((await (await call(history, { cookie: staff })).json()).counts.recent, 0)
+    const mark = (cookie, noticeAt) => call(`mine/moderation/${first.id}/seen`, {
+      method: 'POST', cookie, body: { noticeAt },
+    })
+    assert.equal((await mark(reader, first.notice_at)).status, 404)
+    assert.equal((await mark(author, first.notice_at)).status, 200)
+    assert.equal((await (await call('me', { cookie: author })).json()).user.moderationUnread, 0)
+    const confirmation = cookie => call(history + '/confirm', {
+      method: 'POST', cookie, body: { rule: 'privacy', explanation: '第三者の個人情報を許可なく掲載したため。', restrictionDays: 7 },
+    })
+    assert.equal((await confirmation(reader)).status, 403)
+    const confirmResult = await confirmation(staff)
+    assert.equal(confirmResult.status, 200, await confirmResult.text())
+    assert.equal((await confirmation(staff)).status, 409)
+    assert.equal((await call(`admin/moderation/reports/${secondReportId}/confirm`, {
+      method: 'POST', cookie: staff, body: { rule: 'spam', explanation: '重複した管理者操作です。' },
+    })).status, 409)
+    assert.deepEqual(await DB.prepare("SELECT count(*) AS count, sum(active) AS active FROM reports WHERE post_id = ? AND resolution = 'accepted'")
+      .bind(postId).first(), { count: 3, active: 0 })
+    assert.equal((await numbers()).pendingCounts.reports, before)
+    const reviewedPath = 'admin?section=reports&reportHandling=reviewed'
+    const reviewed = await (await call(reviewedPath, { cookie: staff })).json()
+    assert.equal(reviewed.reports[0].post_id, postId)
+    assert.equal(reviewed.reports[0].report_count, 3)
+    assert.ok(reviewed.reports[0].resolved_at)
+    assert.equal((await call(reviewedPath + '&reportSort=bad', { cookie: staff })).status, 400)
+    const confirmed = (await ownerCases())[0]
+    assert.equal(confirmed.id, first.id)
+    assert.equal(confirmed.state, 'confirmed')
+    assert.equal(confirmed.rule, 'privacy')
+    assert.equal(confirmed.post_body, undefined)
+    assert.equal(confirmed.author_id, undefined)
+    assert.equal((await (await call(history, { cookie: staff })).json()).counts.recent, 1)
+    assert.equal((await call('admin', { method: 'POST', cookie: staff, body: { action: 'publish', id: postId } })).status, 409)
+    const restriction = cookie => call(`admin/moderation/cases/${first.id}/restrict`, {
+      method: 'POST', cookie, body: { days: 7, explanation: '同様の違反を繰り返したため。' },
+    })
+    assert.equal((await restriction(reader)).status, 403)
+    assert.equal((await restriction(staff)).status, 409)
+    assert.ok((await ownerCases())[0].restriction_until > Date.now())
+    const submit = () => call('mine', { method: 'POST', cookie: author, body: { ...draft, status: 'public' } })
+    const blocked = await submit()
+    assert.equal(blocked.status, 403)
+    assert.match((await blocked.json()).error, /投稿制限中/)
+    assert.equal((await call('me', { cookie: author })).status, 200)
+    assert.equal((await call('admin', { method: 'POST', cookie: staff, body: { action: 'delete', id: postId } })).status, 200)
+    assert.equal((await ownerCases())[0].post_deleted, 1)
+    const appeal = cookie => call(`mine/moderation/${first.id}/appeal`, {
+      method: 'POST', cookie, body: { text: '判断の再確認をお願いします。' },
+    })
+    assert.equal((await appeal(reader)).status, 409)
+    assert.equal((await appeal(author)).status, 200)
+    assert.equal((await appeal(author)).status, 409)
+    assert.equal((await call('admin/moderation/appeals', { cookie: reader })).status, 403)
+    const queue = await (await call('admin/moderation/appeals', { cookie: staff })).json()
+    assert.equal(queue.items.find(item => item.id === first.id)?.appeal_text, '判断の再確認をお願いします。')
+    assert.ok(queue.items.some(item => item.id === 'db020000000000000000000000000007'))
+    assert.equal((await ownerCases())[0].appeal_text, undefined)
+    const resolveAppeal = await call(`admin/moderation/appeals/${first.id}`, {
+      method: 'POST', cookie: staff, body: { result: 'accepted', explanation: '判断を取り消しました。' },
+    })
+    assert.equal(resolveAppeal.status, 200)
+    const revoked = (await ownerCases())[0]
+    assert.equal(revoked.state, 'revoked')
+    assert.equal(revoked.appeal_result, 'accepted')
+    assert.equal(revoked.revocation_source, 'appeal')
+    assert.equal(revoked.revocation_reason, '判断を取り消しました。')
+    assert.equal(revoked.post_deleted, 1)
+    assert.equal(revoked.restriction_until, null)
+    assert.ok(await DB.prepare('SELECT ended_at FROM moderation_posting_restrictions WHERE case_id = ?').bind(first.id).first('ended_at'))
+    assert.equal((await submit()).status, 201)
+    assert.equal((await (await call(history, { cookie: staff })).json()).counts.recent, 0)
+    assert.ok(!(await (await call('admin/moderation/appeals', { cookie: staff })).json()).items.some(item => item.id === first.id))
+
+    const timedPost = crypto.randomUUID()
+    await DB.prepare(`INSERT INTO posts (id, author_id, kind, status, title, body, category, tags, source, fingerprint, reviewed_version, created_at, updated_at)
+      VALUES (?, ?, 'member', 'public', '時間差のテスト', '本文です。', '科学', '[]', 'https://example.invalid', ?, 0, ?, ?)`)
+      .bind(timedPost, authorId, timedPost, now, now).run()
+    tokens.set('moderation-timed-fixture', 'report')
+    assert.equal((await call(`posts/${timedPost}/report`, {
+      method: 'POST', cookie: reporter, body: { reason: 'spam', token: 'moderation-timed-fixture' },
+    })).status, 201)
+    assert.equal((await call(`posts/${timedPost}`)).status, 200)
+    assert.ok(!(await ownerCases()).some(row => row.post_id === timedPost))
+    const deadline = Date.now() + 30_000
+    await DB.prepare('UPDATE posts SET hide_at = ? WHERE id = ?').bind(deadline, timedPost).run()
+    await worker.scheduled({ cron: '* * * * *', scheduledTime: new Date(deadline + 1) })
+    assert.equal((await call(`posts/${timedPost}`)).status, 404)
+    assert.equal((await ownerCases()).filter(row => row.post_id === timedPost && row.state === 'pending').length, 1)
+
+    const timedReportId = await DB.prepare('SELECT id FROM reports WHERE post_id = ?').bind(timedPost).first('id')
+    const clear = (id, cookie = staff) => call(`admin/moderation/reports/${id}/clear`, { method: 'POST', cookie, body: {} })
+    assert.equal((await clear(timedReportId, reader)).status, 403)
+    assert.equal((await clear(timedReportId)).status, 200)
+    assert.equal((await clear(timedReportId)).status, 409)
+    assert.equal((await call(`posts/${timedPost}`)).status, 200)
+    assert.equal((await ownerCases()).find(row => row.post_id === timedPost).state, 'cleared')
+
+    const officialPost = crypto.randomUUID()
+    await DB.prepare(`INSERT INTO posts (id, kind, status, title, body, category, tags, source, fingerprint, created_at, updated_at)
+      VALUES (?, 'official', 'public', '公式記事の確認', '公式本文です。', '科学', '[]', 'https://example.invalid', ?, ?, ?)`)
+      .bind(officialPost, officialPost, now, now).run()
+    const officialReporter = await createLocalUser(DB, secret, 'moderation-official-reporter')
+    tokens.set('moderation-official-report', 'report')
+    assert.equal((await call(`posts/${officialPost}/report`, {
+      method: 'POST', cookie: officialReporter, body: { reason: 'spam', token: 'moderation-official-report' },
+    })).status, 201)
+    const officialReport = await DB.prepare('SELECT id FROM reports WHERE post_id = ?').bind(officialPost).first('id')
+    assert.equal((await call(`admin/moderation/reports/${officialReport}/confirm`, {
+      method: 'POST', cookie: staff, body: { restrictionDays: 5 },
+    })).status, 403)
+    assert.equal((await call(`admin/moderation/reports/${officialReport}/confirm`, {
+      method: 'POST', cookie: staff, body: {},
+    })).status, 200)
+    assert.equal((await call(`posts/${officialPost}`)).status, 404)
+    assert.equal(await DB.prepare('SELECT count(*) AS count FROM moderation_cases WHERE post_id = ?').bind(officialPost).first('count'), 0)
+    const officialArchive = await (await call('admin?section=reports&reportHandling=reviewed', { cookie: staff })).json()
+    const [officialDecision] = JSON.parse(officialArchive.reports.find(row => row.post_id === officialPost).undo_batches)
+    assert.equal(officialDecision.outcome, 'accepted')
+    assert.equal(officialDecision.willRevoke, 0)
+    assert.equal(officialDecision.willRepublish, 1)
+    const undoOfficial = async () => call(`admin/moderation/reports/${officialReport}/undo`, {
+      method: 'POST', cookie: staff, body: { batchId: officialDecision.id, explanation: '誤って受理したため' },
+    })
+    const undoneOfficial = await undoOfficial()
+    assert.equal(undoneOfficial.status, 200, await undoneOfficial.clone().text())
+    assert.deepEqual(await undoneOfficial.json(), { ok: true, reopened: 1, republished: true, revoked: false })
+    assert.equal((await undoOfficial()).status, 409)
+    assert.equal((await call(`posts/${officialPost}`)).status, 200)
+    const decisionHistoryURL = `admin/moderation/reports/${officialReport}/decisions`
+    assert.equal((await call(decisionHistoryURL)).status, 401)
+    assert.equal((await call(decisionHistoryURL, { cookie: reader })).status, 403)
+    const decisionHistory = await (await call(decisionHistoryURL, { cookie: staff })).json()
+    assert.deepEqual(decisionHistory.items.map(({ kind, reason, report_count }) => ({ kind, reason, report_count })), [
+      { kind: 'undone', reason: '誤って受理したため', report_count: 1 },
+      { kind: 'accepted', reason: null, report_count: 1 },
+    ])
+    assert.ok(decisionHistory.items.every(item => item.happened_at))
+    assert.equal(decisionHistory.next, null)
+
+
+
+    const heldPost = crypto.randomUUID()
+    await DB.prepare(`INSERT INTO posts (id, kind, status, title, body, category, tags, source, fingerprint, created_at, updated_at)
+      VALUES (?, 'official', 'public', '別の非公開理由の確認', '別理由の本文です。', '科学', '[]', 'https://example.invalid', ?, ?, ?)`)
+      .bind(heldPost, heldPost, now, now).run()
+    tokens.set('moderation-held-report', 'report')
+    assert.equal((await call(`posts/${heldPost}/report`, {
+      method: 'POST', cookie: officialReporter, body: { reason: 'spam', token: 'moderation-held-report' },
+    })).status, 201)
+    const heldReport = await DB.prepare('SELECT id FROM reports WHERE post_id = ?').bind(heldPost).first('id')
+    assert.equal((await call('admin', { method: 'POST', cookie: staff, body: { action: 'hide', id: heldPost } })).status, 200)
+    assert.equal((await numbers()).reports.find(row => row.post_id === heldPost).clear_will_restore, 0)
+    assert.equal((await clear(heldReport)).status, 200)
+    assert.equal(await DB.prepare('SELECT hidden_reason FROM posts WHERE id = ?').bind(heldPost).first('hidden_reason'), 'admin')
+    assert.equal((await call(`posts/${heldPost}`)).status, 404)
+  })
+  await t.test('administrators revoke confirmed violations without creating an appeal', async () => {
+    const authorId = 'admin-revocation-author'
+    const author = await createLocalUser(DB, secret, authorId)
+    const reporter = await createLocalUser(DB, secret, 'admin-revocation-reporter')
+    const reasons = ['申立て前に判断を訂正しました。', '棄却後に判断を訂正しました。', '再確認の結果、違反を取り消します。']
+    const cases = []
+    const now = Date.now()
+    const post = (path, cookie, body) => call(path, { method: 'POST', cookie, body })
+    for (const [i, explanation] of reasons.entries()) {
+      const postId = crypto.randomUUID()
+      await DB.prepare(`INSERT INTO posts
+        (id, author_id, kind, status, title, body, category, tags, source, fingerprint, reviewed_version, created_at, updated_at)
+        VALUES (?, ?, 'member', 'public', ?, ?, '科学', '[]', 'https://example.invalid', ?, 0, ?, ?)`)
+        .bind(postId, authorId, `判定取り消し検証 ${i}`, `説明の本文 ${i}`, postId, now, now).run()
+      const token = `admin-revocation-token-${i}`
+      tokens.set(token, 'report')
+      assert.equal((await post(`posts/${postId}/report`, reporter, { reason: 'privacy', token })).status, 201)
+      const reportId = await DB.prepare('SELECT id FROM reports WHERE post_id = ?').bind(postId).first('id')
+      const groupPath = `admin/moderation/reports/${reportId}`
+      assert.equal((await post(groupPath + '/confirm', staff, {
+        rule: 'privacy', explanation: '最初に確定した理由です。', restrictionDays: 7,
+      })).status, 200)
+      const context = await (await call(groupPath, { cookie: staff })).json()
+      assert.equal(context.current.post_id, postId)
+      assert.equal(context.current.can_republish, 1)
+      cases.push({ id: context.current.id, postId, reportId, groupPath, explanation })
+    }
+    const [noAppeal, rejected, pending] = cases
+    const ownerAppeal = id => post(`mine/moderation/${id}/appeal`, author, { text: '違反として記録された判断の見直しをお願いします。' })
+    assert.equal((await ownerAppeal(rejected.id)).status, 200)
+    assert.equal((await post(`admin/moderation/appeals/${rejected.id}`, staff,
+      { result: 'rejected', explanation: '従前の異議棄却理由です。' })).status, 200)
+    assert.equal((await ownerAppeal(pending.id)).status, 200)
+    assert.equal((await post('admin', staff, { action: 'hide', id: pending.postId })).status, 200)
+    assert.equal((await (await call(pending.groupPath, { cookie: staff })).json()).current.can_republish, 0)
+
+    const revoke = (item, cookie = staff, explanation = item.explanation) =>
+      post(`admin/moderation/cases/${item.id}/revoke`, cookie, { explanation })
+    assert.equal((await revoke(noAppeal, reader)).status, 403)
+    assert.equal((await revoke(noAppeal, staff, '  ')).status, 400)
+    const first = await revoke(noAppeal)
+    assert.equal(first.status, 200)
+    assert.equal((await first.json()).republished, true)
+    assert.equal((await revoke(noAppeal)).status, 409)
+    assert.equal((await call(`posts/${noAppeal.postId}`)).status, 200)
+    assert.equal(await DB.prepare('SELECT count(*) AS n FROM moderation_posting_restrictions WHERE author_id = ? AND ended_at IS NULL')
+      .bind(authorId).first('n'), 2)
+    await DB.prepare(`INSERT INTO posts
+      (id, kind, status, title, body, category, tags, source, fingerprint, created_at, updated_at, hidden_reason, moderation_reason)
+      VALUES (?, 'official', 'hidden', '独立した非公開記録', '説明の本文 1', '科学', '[]', 'https://example.invalid', ?, ?, ?, 'admin', '独立した非公開理由')`)
+      .bind(crypto.randomUUID(), crypto.randomUUID(), now, now).run()
+    const blocked = await revoke(rejected)
+    assert.equal(blocked.status, 200)
+    assert.equal((await blocked.json()).republished, false)
+    assert.equal((await call(`posts/${rejected.postId}`)).status, 404)
+    const last = await revoke(pending)
+    assert.equal(last.status, 200)
+    assert.equal((await last.json()).republished, false)
+    assert.equal(await DB.prepare('SELECT hidden_reason FROM posts WHERE id = ?').bind(pending.postId).first('hidden_reason'), 'admin')
+    assert.equal((await call(`posts/${pending.postId}`)).status, 404)
+    const owner = (await (await call('mine/moderation', { cookie: author })).json()).items
+    for (const entry of cases) {
+      const item = owner.find(item => item.id === entry.id)
+      assert.equal(item.state, 'revoked')
+      assert.equal(item.revocation_source, 'admin')
+      assert.equal(item.revocation_reason, entry.explanation)
+      assert.equal(item.explanation, '最初に確定した理由です。')
+      assert.equal(item.seen_at, null)
+      assert.equal(item.restriction_until, null)
+      assert.equal(await DB.prepare('SELECT active FROM reports WHERE id = ?').bind(entry.reportId).first('active'), 0)
+    }
+    assert.equal(owner.find(item => item.id === noAppeal.id).appealed_at, null)
+    assert.equal(owner.find(item => item.id === noAppeal.id).appeal_result, null)
+    assert.equal(owner.find(item => item.id === rejected.id).appeal_result, 'rejected')
+    assert.equal(owner.find(item => item.id === rejected.id).appeal_explanation, '従前の異議棄却理由です。')
+    assert.equal(owner.find(item => item.id === pending.id).appeal_result, 'accepted')
+    const history = await (await call(noAppeal.groupPath, { cookie: staff })).json()
+    assert.equal(history.current, null)
+    assert.equal(history.counts.total, 0)
+    const queue = await (await call('admin/moderation/appeals', { cookie: staff })).json()
+    assert.ok(!queue.items.some(item => item.id === pending.id))
+    const archive = await (await call('admin?section=reports&reportHandling=reviewed', { cookie: staff })).json()
+    const row = archive.reports.find(row => row.post_id === noAppeal.postId)
+    assert.equal(row.violation_revoked, 1)
+    assert.equal(row.has_violation, 0)
+  })
+  await t.test('reopen only the last no-violation batch without changing visibility', async () => {
+    const authorId = 'reopen-reports-batch-author'
+    const author = await createLocalUser(DB, secret, authorId)
+    const postId = crypto.randomUUID()
+    const now = Date.now()
+    await DB.prepare(`INSERT INTO posts
+      (id, author_id, kind, status, title, body, category, tags, source, fingerprint, reviewed_version, created_at, updated_at)
+      VALUES (?, ?, 'member', 'public', '再確認待ちのテスト', '別の再確認待ち投稿の本文', '科学', '[]', 'https://example.invalid', ?, 0, ?, ?)`)
+      .bind(postId, authorId, postId, now, now).run()
+    const post = (path, cookie, body) => call(path, { method: 'POST', cookie, body })
+    async function report(label, reason) {
+      const accountId = `reopen-reports-${label}`
+      const cookie = await createLocalUser(DB, secret, accountId)
+      tokens.set(accountId, 'report')
+      assert.equal((await post(`posts/${postId}/report`, cookie, { reason, token: accountId })).status, 201)
+      return DB.prepare('SELECT id FROM reports WHERE post_id = ? AND user_id = ?').bind(postId, accountId).first('id')
+    }
+    async function archived() {
+      const list = await (await call('admin?section=reports&reportHandling=reviewed', { cookie: staff })).json()
+      return list.reports.find(row => row.post_id === postId)
+    }
+    async function pending() {
+      const list = await (await call('admin?section=reports&reportHandling=needs_review&reportSort=newest', { cookie: staff })).json()
+      return list.reports.find(row => row.post_id === postId)
+    }
+    const url = id => `admin/moderation/reports/${id}`
+    const earlier = await report('earlier', 'spam')
+    assert.equal((await post(url(earlier) + '/clear', staff, {})).status, 200)
+    const earlierBatch = JSON.parse((await archived()).reopen_batch)
+    assert.equal(earlierBatch.count, 1)
+    const normal = await report('normal', 'spam')
+    const urgent = await report('urgent', 'privacy')
+    assert.equal((await call(`posts/${postId}`)).status, 404)
+    assert.equal((await post(url(urgent) + '/clear', staff, {})).status, 200)
+    assert.equal((await call(`posts/${postId}`)).status, 200)
+    const next = JSON.parse((await archived()).reopen_batch)
+    assert.equal(next.count, 2)
+    const reopen = (batchId, cookie = staff) => post(url(earlier) + '/reopen', cookie, { batchId })
+    assert.equal((await reopen(next.id, reader)).status, 403)
+    assert.equal((await reopen(earlierBatch.id)).status, 409)
+    const reopened = await reopen(next.id)
+    assert.equal(reopened.status, 200, await reopened.clone().text())
+    assert.equal((await reopened.json()).reopened, 2)
+    assert.equal((await reopen(next.id)).status, 409)
+    assert.equal((await pending()).active, 2)
+    assert.equal(await DB.prepare('SELECT active FROM reports WHERE id = ?').bind(earlier).first('active'), 0)
+    assert.equal((await archived()).reopen_batch, null)
+    assert.deepEqual(await DB.prepare('SELECT status, hide_at, hidden_reason FROM posts WHERE id = ?').bind(postId).first(),
+      { status: 'public', hide_at: null, hidden_reason: null })
+    const history = await (await call('mine/moderation', { cookie: author })).json()
+    assert.equal(history.items.filter(item => item.state === 'confirmed' || item.state === 'pending').length, 0)
+    assert.equal((await post(url(normal) + '/confirm', staff, { rule: 'spam', explanation: '再確認で違反を認定', restrictionDays: 7 })).status, 200)
+    assert.equal((await archived()).reopen_batch, null)
+    assert.equal((await reopen(next.id)).status, 409)
+    assert.equal((await post('admin', staff, { action: 'reopen_report', id: normal })).status, 404)
+    const decisions = JSON.parse((await archived()).undo_batches)
+    const acceptedDecision = decisions.find(d => d.outcome === 'accepted')
+    const olderDecision = decisions.find(d => d.outcome === 'rejected')
+    assert.equal(acceptedDecision.count, 2)
+    assert.equal(acceptedDecision.willRevoke, 1)
+    assert.equal(acceptedDecision.willLiftRestriction, 1)
+    assert.equal(olderDecision.count, 1)
+    const undoDecision = (batchId, cookie = staff) => post(url(normal) + '/undo', cookie, { batchId, explanation: '管理者の判断を見直す' })
+    assert.equal((await undoDecision(acceptedDecision.id, reader)).status, 403)
+    const acceptedUndo = await undoDecision(acceptedDecision.id)
+    assert.equal(acceptedUndo.status, 200, await acceptedUndo.clone().text())
+    assert.deepEqual(await acceptedUndo.json(), { ok: true, reopened: 2, republished: true, revoked: true })
+    assert.equal((await call(`posts/${postId}`)).status, 200)
+    assert.equal(await DB.prepare('SELECT active FROM reports WHERE id = ?').bind(earlier).first('active'), 0)
+    const receipt = await DB.prepare('SELECT accepted, reason, report_ids FROM report_decision_undos WHERE post_id = ?')
+      .bind(postId).first()
+    assert.equal(await DB.prepare(`SELECT count(*) AS n FROM moderation_posting_restrictions restriction
+      JOIN moderation_cases m ON m.id = restriction.case_id WHERE m.post_id = ? AND restriction.ended_at IS NULL`).bind(postId).first('n'), 0)
+    assert.equal(receipt.accepted, 1)
+    assert.equal(receipt.reason, '管理者の判断を見直す')
+    assert.deepEqual(JSON.parse(receipt.report_ids).sort(), [normal, urgent].sort())
+    assert.equal((await undoDecision(acceptedDecision.id)).status, 409)
+    const olderUndo = await undoDecision(olderDecision.id)
+    assert.deepEqual(await olderUndo.json(), { ok: true, reopened: 1, republished: false, revoked: false })
+    assert.equal((await pending()).active, 3)
+    const decisionHistory = await (await call(url(normal) + '/decisions', { cookie: staff })).json()
+    assert.equal(decisionHistory.items.filter(item => item.kind === 'undone').length, 2)
+    assert.equal(decisionHistory.items.filter(item => item.kind === 'rejected').length, 2)
+    assert.ok(decisionHistory.items.some(item =>
+      item.kind === 'accepted' && item.report_count === 2 && item.reason === '再確認で違反を認定'))
+    assert.ok(decisionHistory.items.every(item => item.reason !== '誤って受理したため'))
+
+
   })
   await DB.prepare('DELETE FROM session WHERE user_id = ?').bind('writer-fixture').run()
   assert.equal(await DB.prepare('SELECT COUNT(*) AS n FROM disclosure_records WHERE user_id = ?')

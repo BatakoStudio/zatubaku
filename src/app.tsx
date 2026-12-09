@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Cloud, Ghost, History, NotebookPen, Plus, Settings } from 'lucide-react'
 import { api, getGuestId, readGuestIds, saveGuestIds, type Config, type FeedResponse, type Viewer } from './client'
+import { MyModeration } from './moderation-panels'
 import { getAdminSection } from './admin-sections'
 import type { Card, Post } from './content'
 import { CloudStream } from './cloud-stream'
@@ -78,6 +79,13 @@ export function App() {
       if (run === request.current) setLoading(false)
     }
   }, [eaten, guest, me])
+
+  useEffect(() => {
+    if (!me) return
+    const refreshNotices = () => { void refreshMe().catch(() => {}) }
+    window.addEventListener('focus', refreshNotices)
+    return () => window.removeEventListener('focus', refreshNotices)
+  }, [me?.id, refreshMe])
 
   const viewer = me === undefined ? undefined : me?.id ?? null
   useEffect(() => {
@@ -157,6 +165,7 @@ export function App() {
 
   const articleId = route.startsWith('post/') ? route.slice(5) : undefined
   const adminSection = getAdminSection(route)
+  const ownPosts = route === 'mine' || route === 'mine/moderation'
   const atSky = route === 'sky'
   const inBelly = route === 'history'
   const countLabel = !me && guest.length > 0 ? guest.length : null
@@ -176,8 +185,8 @@ export function App() {
           <a className={route === 'history' ? 'nav-active' : ''} href="#history" aria-current={route === 'history' ? 'page' : undefined}>
             <History size={18} />お腹のなか{countLabel !== null && <span className="count-badge">{countLabel}</span>}
           </a>
-          {me && <a className={route === 'mine' ? 'nav-active' : ''} href="#mine" aria-current={route === 'mine' ? 'page' : undefined}>
-            <NotebookPen size={18} />振る舞った雑学
+          {me && <a className={ownPosts ? 'nav-active' : ''} href="#mine" aria-current={ownPosts ? 'page' : undefined}>
+            <NotebookPen size={18} />振る舞った雑学{Boolean(me.moderationUnread) && <span className="count-badge" aria-label={`投稿のお知らせ未読 ${me.moderationUnread}件`}>{me.moderationUnread}</span>}
           </a>}
           {me?.admin && <a className={adminSection ? 'nav-active' : ''} href="#admin" aria-current={adminSection ? 'page' : undefined}>
             <Settings size={18} />運用管理
@@ -221,6 +230,7 @@ export function App() {
           {route === 'recover' && (me ? <AccountPanel me={me} config={config} refreshMe={refreshMe} />
             : <RegistrationPanel config={config} refreshMe={refreshMe} recovery />)}
           {route === 'mine' && (me ? <PostsPanel /> : <LoginLink />)}
+          {route === 'mine/moderation' && (me ? <MyModeration onSeen={() => { void refreshMe().catch(() => {}) }} /> : <LoginLink />)}
           {adminSection && (me === undefined ? <p role="status">ログイン状態を確認しています…</p>
             : me?.admin ? <AdminPanel section={adminSection} />
               : me ? <section><h1>管理者権限が必要です</h1><a className="button primary" href="#sky">雑学の空に戻る</a></section>
@@ -228,7 +238,7 @@ export function App() {
           {route === 'rights' && <RightsPanel config={config} />}
           {route === 'contact' && <ContactPanel config={config} />}
           {['terms', 'privacy', 'guidelines', 'ai'].includes(route) && <Policies page={route} />}
-          {articleId === undefined && !adminSection && !['history', 'account', 'register', 'recover', 'mine', 'rights', 'contact', 'terms', 'privacy', 'guidelines', 'ai'].includes(route) &&
+          {articleId === undefined && !adminSection && !ownPosts && !['history', 'account', 'register', 'recover', 'rights', 'contact', 'terms', 'privacy', 'guidelines', 'ai'].includes(route) &&
             <section><h1>ページが見つかりません</h1><a className="button primary" href="#sky">雑学の空に戻る</a></section>}
         </div>
         {inBelly && <a href="#sky" className="belly-exterior" aria-label="お腹の外に出て雑学の空へ">

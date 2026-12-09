@@ -8,6 +8,7 @@ export interface Viewer {
   id: string
   admin: boolean
   googleLinked: boolean
+  moderationUnread?: number
 }
 
 export interface Config {

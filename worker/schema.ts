@@ -131,6 +131,8 @@ export const reports = sqliteTable('reports', {
   active: integer('active', { mode: 'boolean' }).notNull().default(true),
   resolution: text('resolution', { enum: ['accepted', 'rejected'] }),
   resolvedAt: integer('resolved_at'),
+  clearBatchId: text('clear_batch_id'),
+  decisionBatchId: text('decision_batch_id'),
   createdAt: integer('created_at').notNull(),
   notifiedAt: integer('notified_at'),
   notificationAttempts: integer('notification_attempts').notNull().default(0),
@@ -140,6 +142,65 @@ export const reports = sqliteTable('reports', {
   index('reports_post_active').on(t.postId, t.active),
   index('reports_user_created').on(t.userId, t.createdAt),
   index('reports_created').on(t.createdAt),
+  index('reports_clear_batch').on(t.clearBatchId).where(sql`${t.clearBatchId} IS NOT NULL`),
+  index('reports_decision_batch').on(t.postId, t.decisionBatchId).where(sql`${t.active} = 0`),
+])
+
+// These tables are written transactionally by the moderation SQL and Worker endpoints.
+export const reportDecisionUndos = sqliteTable('report_decision_undos', {
+  id: text('id').notNull().primaryKey(),
+  postId: text('post_id').notNull(),
+  batchId: text('batch_id').notNull(),
+  actorId: text('actor_id').notNull(),
+  reason: text('reason').notNull(),
+  accepted: integer('accepted').notNull(),
+  decidedAt: integer('decided_at'),
+  reportIds: text('report_ids').notNull(),
+  createdAt: integer('created_at').notNull(),
+})
+
+export const moderationCases = sqliteTable('moderation_cases', {
+  id: text('id').notNull().primaryKey(),
+  authorId: text('author_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
+  postId: text('post_id').notNull(),
+  postCreatedAt: integer('post_created_at').notNull(),
+  state: text('state', { enum: ['pending', 'cleared', 'confirmed', 'revoked'] }).notNull(),
+  autoHiddenAt: integer('auto_hidden_at'),
+  rule: text('rule'),
+  explanation: text('explanation'),
+  confirmedAt: integer('confirmed_at'),
+  confirmationId: text('confirmation_id').unique(),
+  appealText: text('appeal_text'),
+  appealedAt: integer('appealed_at'),
+  appealResult: text('appeal_result', { enum: ['accepted', 'rejected'] }),
+  appealExplanation: text('appeal_explanation'),
+  appealResolvedAt: integer('appeal_resolved_at'),
+  revokedAt: integer('revoked_at'),
+  revocationSource: text('revocation_source', { enum: ['appeal', 'admin'] }),
+  revocationReason: text('revocation_reason'),
+  noticeAt: integer('notice_at').notNull(),
+  seenAt: integer('seen_at'),
+}, t => [
+  uniqueIndex('moderation_open_post').on(t.postId).where(sql`${t.state} IN ('pending', 'confirmed')`),
+  index('moderation_author_history').on(t.authorId, sql`${t.noticeAt} DESC`, t.id),
+  index('moderation_open_appeals').on(t.appealedAt).where(sql`${t.appealedAt} IS NOT NULL AND ${t.appealResolvedAt} IS NULL`),
+  index('moderation_unread_author').on(t.authorId).where(sql`${t.seenAt} IS NULL`),
+  check('moderation_case_state', sql`${t.state} IN ('pending', 'cleared', 'confirmed', 'revoked')`),
+  check('moderation_case_appeal_result', sql`${t.appealResult} IN ('accepted', 'rejected')`),
+  check('moderation_case_revocation_source', sql`${t.revocationSource} IN ('appeal', 'admin')`),
+])
+
+export const moderationPostingRestrictions = sqliteTable('moderation_posting_restrictions', {
+  id: text('id').notNull().primaryKey(),
+  caseId: text('case_id').notNull().references(() => moderationCases.id, { onDelete: 'cascade' }),
+  authorId: text('author_id').notNull().references(() => user.id, { onDelete: 'cascade' }),
+  explanation: text('explanation').notNull(),
+  startsAt: integer('starts_at').notNull(),
+  expiresAt: integer('expires_at').notNull(),
+  endedAt: integer('ended_at'),
+}, t => [
+  index('moderation_restriction_author').on(t.authorId, t.expiresAt).where(sql`${t.endedAt} IS NULL`),
+  index('moderation_restriction_case').on(t.caseId, t.startsAt),
 ])
 
 export const rightsClaims = sqliteTable('rights_claims', {

@@ -4,7 +4,7 @@ import { secureHeaders } from 'hono/secure-headers'
 import { and, asc, desc, eq, gt, gte, getTableColumns, inArray, isNull, lt, ne, notExists, or, sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { z } from 'zod'
-import { adminSections } from '../src/admin-sections'
+import { adminSections, defaultReportSort, reportQueues, reportSorts } from '../src/admin-sections'
 import { categories, limits, reportReasons } from '../src/content'
 import { cardFields, publicFields, visible } from './access'
 import { authEnabled, createAuth, enabled, getOrigin, getRequestOrigin, googleEnabled, type Bindings } from './auth'
@@ -175,6 +175,9 @@ app.onError((error, c) => {
   if (cause.message.includes('report_daily_limit')) return c.json({ error: '本日の通報上限に達しました。' }, 429)
   if (cause.message.includes('report_ineligible')) return c.json({ error: 'この雑学を通報できません。' }, 400)
   if (cause.message.includes('blocked_repost')) return c.json({ error: '公開制限中の雑学は再投稿できません。' }, 409)
+  if (cause.message.includes('moderation_posting_restricted')) return c.json({
+    error: '投稿制限中のため公開審査に提出できません。「投稿のお知らせ・違反履歴」でご確認ください。',
+  }, 403)
   if (cause.message.includes('posts_disabled')) return c.json({ error: '現在、投稿を停止しています。' }, 403)
   if (cause.message.includes('UNIQUE constraint failed: reports')) return c.json({ error: 'この雑学は通報済みです。' }, 409)
   console.error('API request failed', error.name)
@@ -272,8 +275,10 @@ app.get('/api/me', async c => {
   if (!user) return c.json({ user: null })
   const google = await c.env.DB.prepare("SELECT 1 FROM account WHERE user_id = ? AND provider_id = 'google'")
     .bind(user.id).first()
+  const moderationUnread = await c.env.DB.prepare('SELECT count(*) AS n FROM moderation_cases WHERE author_id = ? AND seen_at IS NULL')
+    .bind(user.id).first<number>('n')
   return c.json({ user: { id: user.id,
-    admin: isAdmin(c, user.email), googleLinked: Boolean(google) } })
+    admin: isAdmin(c, user.email), googleLinked: Boolean(google), moderationUnread: moderationUnread ?? 0 } })
 })
 
 app.delete('/api/me/google', async c => {
@@ -435,6 +440,56 @@ app.post('/api/history/import', async c => {
   } else {
     await insert.run()
   }
+  return c.json({ ok: true })
+})
+
+const moderationId = z.string().regex(/^[a-f0-9]{32}$/)
+const moderationText = z.string().trim().min(1).max(1200)
+const moderationFields = `m.id, m.post_id, m.post_created_at, m.state, m.auto_hidden_at, m.rule, m.explanation,
+  m.confirmed_at, m.appealed_at, m.appeal_result, m.appeal_explanation, m.appeal_resolved_at, m.notice_at,
+  m.seen_at, m.revoked_at, m.revocation_source, m.revocation_reason, CASE WHEN p.id IS NULL OR p.status = 'deleted' THEN 1 ELSE 0 END AS post_deleted,
+  (SELECT max(expires_at) FROM moderation_posting_restrictions WHERE case_id = m.id AND ended_at IS NULL) AS restriction_until,
+  (SELECT explanation FROM moderation_posting_restrictions WHERE case_id = m.id ORDER BY starts_at DESC, id DESC LIMIT 1) AS restriction_explanation`
+const canRepublishRevokedViolation = `
+  p.status = 'hidden' AND p.hidden_reason = 'report_violation' AND p.body != '' AND p.source != ''
+  AND p.author_id IS NOT NULL AND p.reviewed_version = p.content_version
+  AND NOT EXISTS (SELECT 1 FROM reports WHERE post_id = p.id AND active = 1)
+  AND NOT EXISTS (SELECT 1 FROM posts other WHERE other.id != p.id AND (other.fingerprint = p.fingerprint OR other.body = p.body)
+    AND (other.hide_at IS NOT NULL OR other.moderation_reason IS NOT NULL))`
+const moderationOffset = z.coerce.number().int().min(0).max(100_000)
+const moderationNotFound = () => new HTTPException(404, { message: '対象の記録が見つかりません。' })
+const moderationConflict = () => new HTTPException(409, { message: 'すでに処理されたか、現在はこの操作ができません。' })
+
+app.get('/api/mine/moderation', async c => {
+  const user = await identity(c, true)
+  const offset = parse(moderationOffset, c.req.query('offset') || '0')
+  const { results } = await c.env.DB.prepare(`
+    SELECT ${moderationFields} FROM moderation_cases m LEFT JOIN posts p ON p.id = m.post_id
+    WHERE m.author_id = ? ORDER BY m.notice_at DESC, m.id LIMIT 31 OFFSET ?
+  `).bind(user.id, offset).all()
+  return c.json({ items: results.slice(0, 30), next: results.length > 30 ? offset + 30 : null })
+})
+
+app.post('/api/mine/moderation/:id/seen', async c => {
+  const user = await identity(c, true)
+  const id = parse(moderationId, c.req.param('id'))
+  const { noticeAt } = await input(c, z.object({ noticeAt: z.number().int().positive() }))
+  const result = await c.env.DB.prepare('UPDATE moderation_cases SET seen_at = notice_at WHERE id = ? AND author_id = ? AND notice_at = ?')
+    .bind(id, user.id, noticeAt).run()
+  if (!result.meta.changes) throw moderationNotFound()
+  return c.json({ ok: true })
+})
+
+app.post('/api/mine/moderation/:id/appeal', async c => {
+  const user = await identity(c, true)
+  const id = parse(moderationId, c.req.param('id'))
+  const { text } = await input(c, z.object({ text: moderationText }))
+  const result = await c.env.DB.prepare(`
+    UPDATE moderation_cases SET appeal_text = ?, appealed_at = ?, appeal_result = NULL,
+      appeal_resolved_at = NULL, appeal_explanation = NULL
+    WHERE id = ? AND author_id = ? AND state IN ('pending', 'confirmed') AND appealed_at IS NULL
+  `).bind(text, Date.now(), id, user.id).run()
+  if (!result.meta.changes) throw moderationConflict()
   return c.json({ ok: true })
 })
 
@@ -710,6 +765,53 @@ app.post('/api/admin/ai/run', async c => {
   return c.json({ count }, 202)
 })
 
+// Both the preview and the write use the same visibility conditions.
+const canRestoreReportVisibility = `
+  NOT EXISTS (SELECT 1 FROM moderation_cases WHERE post_id = p.id AND state = 'confirmed')
+  AND ((p.status = 'public' AND p.hide_at IS NOT NULL)
+    OR (p.status = 'hidden' AND p.hidden_reason = 'report_timeout'
+      AND (p.kind = 'official' OR p.reviewed_version = p.content_version)
+      AND (p.source != '' OR p.kind = 'ai') AND p.body != ''
+      AND (p.kind != 'member' OR p.author_id IS NOT NULL)
+      AND (p.kind != 'member' OR NOT EXISTS (
+        SELECT 1 FROM posts other WHERE other.id != p.id AND (other.fingerprint = p.fingerprint OR other.body = p.body)
+          AND (other.hide_at IS NOT NULL OR other.moderation_reason IS NOT NULL)
+      ))))`
+
+// Reopen only the latest completed no-violation decision for this post.
+const canReopenReportBatch = `
+  p.status != 'deleted' AND a.action = 'clear_report_group' AND a.target = p.id
+  AND NOT EXISTS (SELECT 1 FROM moderation_cases m WHERE m.post_id = p.id AND m.state = 'confirmed')
+  AND NOT EXISTS (SELECT 1 FROM reports other WHERE other.post_id = p.id AND (
+    other.active = 1 OR (other.resolved_at >= a.created_at AND other.clear_batch_id IS NOT a.id)
+  ))`
+const countClearedReportBatch = `
+  SELECT count(*) FROM reports closed
+  WHERE closed.post_id = p.id AND closed.clear_batch_id = a.id
+    AND closed.active = 0 AND closed.resolution = 'rejected' AND closed.resolved_at = a.created_at`
+
+// Reopening the queue never overrides deletion, an independent hide, or other open reports.
+const canRepublishUndoneDecision = `
+  d.accepted = 1 AND p.status = 'hidden' AND p.updated_at = d.decided_at
+  AND (
+    (p.hidden_reason = 'report_violation' AND (
+      EXISTS (SELECT 1 FROM audit a WHERE a.id = d.batch_id AND a.action = 'confirm_report_group' AND a.target = p.id)
+      OR EXISTS (SELECT 1 FROM moderation_cases m WHERE m.confirmation_id = d.batch_id AND m.post_id = p.id)
+    ))
+    OR (p.hidden_reason = 'admin' AND EXISTS (
+      SELECT 1 FROM audit a WHERE a.action = 'hide_report' AND a.target = d.batch_id AND a.created_at = d.decided_at
+    ))
+  )
+  AND (p.kind = 'official' OR p.reviewed_version = p.content_version)
+  AND p.body != '' AND (p.source != '' OR p.kind = 'ai')
+  AND (p.kind != 'member' OR p.author_id IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM reports WHERE post_id = p.id AND active = 1)
+  AND NOT EXISTS (SELECT 1 FROM moderation_cases m WHERE m.post_id = p.id AND m.state = 'confirmed' AND m.confirmation_id IS NOT d.batch_id)
+  AND (p.kind != 'member' OR NOT EXISTS (
+    SELECT 1 FROM posts other WHERE other.id != p.id AND (other.fingerprint = p.fingerprint OR other.body = p.body)
+      AND (other.hide_at IS NOT NULL OR other.moderation_reason IS NOT NULL)
+  ))`
+
 app.get('/api/admin', async c => {
   await requireAdmin(c)
   const section = parse(z.enum(adminSections).optional(), c.req.query('section'))
@@ -721,6 +823,13 @@ app.get('/api/admin', async c => {
     'generation_failed', 'generation_skipped', 'generation_generated']), c.req.query('state') || 'all')
   const reportHandling = parse(z.enum(['all', 'needs_review', 'reviewed', 'accepted', 'rejected', 'unknown']),
     c.req.query('reportHandling') || 'all')
+  const reportQueue = parse(z.enum(['all', ...reportQueues]), c.req.query('reportQueue') ?? 'all')
+  const reportSort = parse(z.enum(reportSorts), c.req.query('reportSort') ?? defaultReportSort(reportHandling))
+  const reportOrder = {
+    oldest: 'r.first_report_at ASC',
+    newest: 'r.created_at DESC',
+    resolved: 'r.resolved_at DESC NULLS LAST, r.created_at DESC',
+  }[reportSort]
   const reportPostState = parse(z.enum(['all', 'public', 'hidden', 'report_hidden', 'report_scheduled', 'deleted', 'missing']),
     c.req.query('reportState') || 'all')
   const sort = parse(z.enum(['updated', 'newest', 'oldest']), c.req.query('sort') || 'updated')
@@ -806,6 +915,73 @@ app.get('/api/admin', async c => {
           OR (?4 = 'deleted' AND p.status = 'deleted'))
       ORDER BY r.created_at DESC, r.id LIMIT 31 OFFSET ?
     `).bind(now, offset, reportHandling, reportPostState, offset),
+    reportGroups: c.env.DB.prepare(`
+      WITH by_reason AS (
+        SELECT post_id, reason, count(*) AS count, min(id) AS id, min(created_at) AS first_report_at, max(created_at) AS created_at,
+          max(resolved_at) AS resolved_at, sum(active) AS active,
+          sum(CASE WHEN active = 0 AND resolution = 'accepted' THEN 1 ELSE 0 END) AS accepted,
+          sum(CASE WHEN active = 0 AND resolution = 'rejected' THEN 1 ELSE 0 END) AS rejected
+        FROM reports
+        WHERE (?2 = 'all' OR (?2 = 'needs_review' AND active = 1) OR (?2 = 'reviewed' AND active = 0)
+          OR (?2 = 'accepted' AND active = 0 AND resolution = 'accepted')
+          OR (?2 = 'rejected' AND active = 0 AND resolution = 'rejected')
+          OR (?2 = 'unknown' AND active = 0 AND resolution IS NULL))
+          AND (?5 = 'all' OR (?5 = 'member') = EXISTS (
+            SELECT 1 FROM posts p WHERE p.id = reports.post_id AND p.kind = 'member'
+          ))
+        GROUP BY post_id, reason
+      ), cases AS (
+        SELECT post_id, min(id) AS id, min(first_report_at) AS first_report_at,
+          max(created_at) AS created_at, max(resolved_at) AS resolved_at,
+          sum(count) AS report_count, sum(active) AS active, sum(accepted) AS accepted, sum(rejected) AS rejected,
+          json_group_object(reason, count) AS reasons
+        FROM by_reason GROUP BY post_id
+      )
+      SELECT r.*, p.title AS post_title, p.body AS post_body, p.kind AS post_kind, p.author_id,
+        p.category AS post_category, p.tags AS post_tags, p.source AS post_source, p.hide_at AS post_hide_at,
+        CASE
+          WHEN p.status = 'hidden' AND p.hidden_reason = 'report_timeout' THEN 'report_hidden'
+          WHEN p.status = 'public' AND p.hide_at <= ?1 THEN 'report_hidden'
+          ELSE p.status
+        END AS post_status,
+        EXISTS(SELECT 1 FROM moderation_cases WHERE post_id = r.post_id AND state = 'confirmed') AS has_violation,
+        EXISTS(SELECT 1 FROM moderation_cases WHERE post_id = r.post_id AND state = 'revoked') AS violation_revoked,
+        CASE WHEN (p.status = 'hidden' OR (p.status = 'public' AND p.hide_at <= ?1))
+          AND (${canRestoreReportVisibility}) THEN 1 ELSE 0 END AS clear_will_restore,
+        (SELECT json_object('id', a.id, 'count', (${countClearedReportBatch})) FROM audit a
+          WHERE (?2 IN ('all', 'reviewed', 'rejected')) AND (${canReopenReportBatch})
+          AND (${countClearedReportBatch}) > 0
+          ORDER BY a.created_at DESC, a.id LIMIT 1) AS reopen_batch,
+        (SELECT json_group_array(json_object(
+          'id', d.batch_id, 'count', d.report_count, 'outcome', CASE
+            WHEN d.accepted = 1 THEN 'accepted' WHEN d.rejected = 1 THEN 'rejected' ELSE 'unknown' END,
+          'decidedAt', d.decided_at,
+          'willRepublish', CASE WHEN ${canRepublishUndoneDecision} THEN 1 ELSE 0 END,
+          'willRevoke', EXISTS (SELECT 1 FROM moderation_cases m
+            WHERE m.post_id = p.id AND m.confirmation_id = d.batch_id AND m.state = 'confirmed'),
+          'willLiftRestriction', EXISTS (SELECT 1 FROM moderation_cases m
+            JOIN moderation_posting_restrictions restriction ON restriction.case_id = m.id
+            WHERE m.post_id = p.id AND m.confirmation_id = d.batch_id AND m.state = 'confirmed'
+              AND restriction.ended_at IS NULL AND restriction.expires_at > ?1)
+        )) FROM (
+          SELECT coalesce(closed.decision_batch_id, closed.id) AS batch_id, max(closed.resolved_at) AS decided_at,
+            max(CASE WHEN closed.resolution = 'accepted' THEN 1 ELSE 0 END) AS accepted,
+            max(CASE WHEN closed.resolution = 'rejected' THEN 1 ELSE 0 END) AS rejected, count(*) AS report_count
+          FROM reports closed WHERE closed.post_id = r.post_id AND closed.active = 0
+          GROUP BY coalesce(closed.decision_batch_id, closed.id) ORDER BY decided_at DESC, batch_id
+        ) d WHERE ?2 != 'needs_review') AS undo_batches
+
+      FROM cases r LEFT JOIN posts p ON p.id = r.post_id
+      WHERE ?3 = 'all'
+        OR (?3 = 'missing' AND p.id IS NULL)
+        OR (?3 = 'report_hidden' AND ((p.status = 'hidden' AND p.hidden_reason = 'report_timeout')
+          OR (p.status = 'public' AND p.hide_at <= ?1)))
+        OR (?3 = 'report_scheduled' AND p.status = 'public' AND p.hide_at > ?1)
+        OR (?3 = 'hidden' AND p.status = 'hidden' AND p.hidden_reason IS NOT 'report_timeout')
+        OR (?3 = 'public' AND p.status = 'public' AND (p.hide_at IS NULL OR p.hide_at > ?1))
+        OR (?3 = 'deleted' AND p.status = 'deleted')
+      ORDER BY ${reportOrder}, r.post_id LIMIT 31 OFFSET ?4
+    `).bind(now, reportHandling, reportPostState, offset, reportQueue),
     claims: c.env.DB.prepare(`
       SELECT id, post_link, email, details, created_at, completed_at, notified_at, notification_attempts FROM rights_claims
       WHERE ?1 = 'all' OR (?1 = 'open' AND completed_at IS NULL) OR (?1 = 'completed' AND completed_at IS NOT NULL)
@@ -819,24 +995,367 @@ app.get('/api/admin', async c => {
     `).bind(inquiryHandling, offset),
     authors: c.env.DB.prepare('SELECT author_id FROM posts WHERE author_id IS NOT NULL GROUP BY author_id ORDER BY max(created_at) DESC, author_id LIMIT 30'),
     pendingCounts: c.env.DB.prepare(`
-      SELECT (SELECT count(*) FROM reports WHERE active = 1) AS reports,
+      SELECT
+        count(DISTINCT CASE WHEN p.kind = 'member' THEN r.post_id END) AS reports,
+        count(DISTINCT CASE WHEN p.kind IS NOT 'member' THEN r.post_id END) AS editorialReports,
         (SELECT count(*) FROM rights_claims WHERE completed_at IS NULL) AS claims,
         (SELECT count(*) FROM inquiries WHERE completed_at IS NULL) AS inquiries
+      FROM reports r LEFT JOIN posts p ON p.id = r.post_id WHERE r.active = 1
     `),
   }
   const selected = {
-    content: 'posts', reports: 'reports', claims: 'claims',
+    content: 'posts', reports: 'reportGroups', claims: 'claims',
     inquiries: 'inquiries', accounts: 'authors', settings: 'settings',
   } as const
   const keys: (keyof typeof queries)[] = section ? [selected[section]] : ['posts', 'reports', 'claims', 'settings', 'inquiries']
   if (section) keys.push('pendingCounts')
   const results = await c.env.DB.batch(keys.map(key => queries[key]))
   const rows = (key: keyof typeof queries) => results[keys.indexOf(key)]?.results ?? []
-  const allPosts = rows('posts'), allReports = rows('reports'), claims = rows('claims'), inquiries = rows('inquiries')
+  const allPosts = rows('posts'), allReports = rows(section === 'reports' ? 'reportGroups' : 'reports'), claims = rows('claims'), inquiries = rows('inquiries')
+  const pending = rows('pendingCounts')[0] as {
+    reports: number; editorialReports: number; claims: number; inquiries: number
+  } | undefined
   return c.json({ posts: allPosts.slice(0, 30), reports: allReports.slice(0, 30), claims: claims.slice(0, 30), settings: rows('settings'), inquiries: inquiries.slice(0, 30), authors: rows('authors'),
-    pendingCounts: rows('pendingCounts')[0],
+    pendingCounts: pending && { reports: pending.reports, claims: pending.claims, inquiries: pending.inquiries },
+    reportQueueCounts: pending && { member: pending.reports, editorial: pending.editorialReports },
     articleNext: allPosts.length > 30 ? articleOffset + 30 : null,
     next: Math.max(section === 'content' ? allPosts.length : 0, allReports.length, claims.length, inquiries.length) > 30 ? offset + 30 : null })
+})
+
+app.get('/api/admin/moderation/reports/:id', async c => {
+  await requireAdmin(c)
+  const id = parse(idSchema, c.req.param('id'))
+  const offset = parse(moderationOffset, c.req.query('offset') || '0')
+  const now = Date.now()
+  const target = await c.env.DB.prepare(`
+    SELECT p.author_id, COALESCE(f.suspended, 0) AS suspended, u.email_verified,
+      (SELECT max(expires_at) FROM moderation_posting_restrictions
+        WHERE author_id = p.author_id AND ended_at IS NULL AND expires_at > ?1) AS restriction_until,
+      (SELECT max(created_at) FROM audit WHERE target = p.author_id AND action = 'suspend') AS last_suspended_at,
+      (SELECT max(confirmed_at) FROM moderation_cases
+        WHERE author_id = p.author_id AND state = 'confirmed') AS last_confirmed_at,
+      u.email AS account_email
+    FROM reports r LEFT JOIN posts p ON p.id = r.post_id LEFT JOIN profiles f ON f.user_id = p.author_id
+      LEFT JOIN user u ON u.id = p.author_id
+    WHERE r.id = ?2
+  `).bind(now, id).first<{ author_id: string | null; suspended: number; email_verified: number | null;
+    restriction_until: number | null; last_suspended_at: number | null; last_confirmed_at: number | null; account_email: string | null }>()
+  if (!target) throw moderationNotFound()
+  const { email_verified, account_email, ...account } = target
+  const summary = { ...account, can_restrict: email_verified === 1 && !isAdmin(c, account_email ?? undefined) }
+  if (!target.author_id) return c.json({ target: summary, items: [], counts: { recent: 0, total: 0 }, actions: [], next: null })
+  const [history, counts, actions, current] = await c.env.DB.batch([
+    c.env.DB.prepare(`SELECT ${moderationFields} FROM moderation_cases m LEFT JOIN posts p ON p.id = m.post_id
+      WHERE m.author_id = ? ORDER BY m.notice_at DESC, m.id LIMIT 31 OFFSET ?`).bind(target.author_id, offset),
+    c.env.DB.prepare(`SELECT count(*) AS total, count(CASE WHEN confirmed_at >= ? THEN 1 END) AS recent
+      FROM moderation_cases WHERE author_id = ? AND state = 'confirmed'`).bind(now - 90 * 86400000, target.author_id),
+    c.env.DB.prepare("SELECT action, created_at FROM audit WHERE target = ? AND action IN ('suspend', 'restore') ORDER BY created_at DESC LIMIT 20")
+      .bind(target.author_id),
+    c.env.DB.prepare(`SELECT ${moderationFields}, CASE WHEN ${canRepublishRevokedViolation}
+      THEN 1 ELSE 0 END AS can_republish FROM reports r JOIN moderation_cases m ON m.post_id = r.post_id
+      LEFT JOIN posts p ON p.id = m.post_id
+      WHERE r.id = ? AND m.state = 'confirmed'`).bind(id),
+  ])
+  return c.json({ target: summary, current: current.results[0] ?? null, items: history.results.slice(0, 30), counts: counts.results[0], actions: actions.results,
+    next: history.results.length > 30 ? offset + 30 : null })
+})
+
+app.get('/api/admin/moderation/reports/:id/decisions', async c => {
+  await requireAdmin(c)
+  const id = parse(idSchema, c.req.param('id'))
+  const offset = parse(moderationOffset, c.req.query('offset') || '0')
+  const postId = await c.env.DB.prepare('SELECT post_id FROM reports WHERE id = ?').bind(id).first<string>('post_id')
+  if (!postId) throw moderationNotFound()
+  const { results } = await c.env.DB.prepare(`
+    WITH originals AS (
+      SELECT coalesce(decision_batch_id, id) AS batch_id, max(resolved_at) AS happened_at,
+        max(CASE resolution WHEN 'accepted' THEN 2 WHEN 'rejected' THEN 1 ELSE 0 END) AS outcome,
+        count(*) AS report_count
+      FROM reports WHERE post_id = ?1 AND active = 0
+      GROUP BY coalesce(decision_batch_id, id)
+      UNION ALL
+      SELECT u.batch_id, u.decided_at, CASE WHEN u.accepted = 1 THEN 2 ELSE 0 END, json_array_length(u.report_ids)
+      FROM report_decision_undos u WHERE u.post_id = ?1
+      UNION ALL
+      SELECT a.id, a.created_at, CASE a.action WHEN 'confirm_report_group' THEN 2 ELSE 1 END, NULL
+      FROM audit a WHERE a.target = ?1 AND a.action IN ('confirm_report_group', 'clear_report_group')
+      UNION ALL
+      SELECT r.id, a.created_at, CASE a.action WHEN 'hide_report' THEN 2 ELSE 1 END, 1
+      FROM reports r JOIN audit a ON a.target = r.id AND a.action IN ('hide_report', 'dismiss', 'republish_report')
+      WHERE r.post_id = ?1
+    ), decisions AS (
+      SELECT batch_id, happened_at, max(outcome) AS outcome, max(report_count) AS report_count
+      FROM originals GROUP BY batch_id, happened_at
+    ), events AS (
+      SELECT d.batch_id || ':' || coalesce(d.happened_at, -1) AS id, d.happened_at, d.report_count,
+        CASE d.outcome WHEN 2 THEN 'accepted' WHEN 1 THEN 'rejected' ELSE 'unknown' END AS kind,
+        (SELECT m.explanation FROM moderation_cases m
+          WHERE m.post_id = ?1 AND m.confirmation_id = d.batch_id) AS reason,
+        0 AS tie_priority
+      FROM decisions d
+      UNION ALL
+      SELECT id, created_at, json_array_length(report_ids), 'undone', reason, 1
+      FROM report_decision_undos WHERE post_id = ?1
+      UNION ALL
+      SELECT a.id, a.created_at, NULL, 'reopened', NULL, 1 FROM audit a
+      WHERE a.action = 'reopen_report_group' AND a.target = ?1
+    )
+    SELECT id, happened_at, report_count, kind, reason FROM events
+    ORDER BY happened_at DESC NULLS LAST, tie_priority DESC, id LIMIT 21 OFFSET ?2
+  `).bind(postId, offset).all()
+  return c.json({ items: results.slice(0, 20), next: results.length > 20 ? offset + 20 : null })
+})
+
+app.post('/api/admin/moderation/reports/:id/confirm', async c => {
+  const admin = await requireAdmin(c)
+  const reportId = parse(idSchema, c.req.param('id'))
+  const { rule, explanation, restrictionDays } = await input(c, z.object({
+    rule: z.enum(Object.keys(reportReasons)).optional(), explanation: moderationText.optional(),
+    restrictionDays: z.number().int().min(1).max(365).optional(),
+  }))
+  const target = await c.env.DB.prepare(`
+    SELECT p.id, p.author_id, u.email, u.email_verified
+    FROM reports r JOIN posts p ON p.id = r.post_id LEFT JOIN user u ON u.id = p.author_id
+    WHERE r.id = ? AND p.status != 'deleted'
+  `).bind(reportId).first<{ id: string; author_id: string | null; email: string | null; email_verified: number | null }>()
+  if (!target) throw moderationConflict()
+  if (target.author_id && (!rule || !explanation)) {
+    throw new HTTPException(400, { message: '違反項目と本人に伝える理由を入力してください。' })
+  }
+  if (restrictionDays !== undefined && (!target.author_id || target.email_verified !== 1 || isAdmin(c, target.email ?? undefined))) {
+    throw new HTTPException(403, { message: 'このアカウントには投稿制限を設定できません。' })
+  }
+  const now = Date.now()
+  const operation = crypto.randomUUID()
+  const prepare = (query: string, ...args: unknown[]) => c.env.DB.prepare(query).bind(...args)
+  // The audit row is also the transaction-local gate: no outstanding reports means no mutation.
+  const decided = 'SELECT target FROM audit WHERE id = ?'
+  const statements = [
+    prepare(`INSERT INTO audit SELECT ?, ?, 'confirm_report_group', p.id, ? FROM posts p
+      WHERE p.id = ? AND p.status != 'deleted' AND p.author_id IS ?
+        AND EXISTS (SELECT 1 FROM reports WHERE post_id = p.id AND active = 1)
+        AND NOT EXISTS (SELECT 1 FROM moderation_cases WHERE post_id = p.id AND state = 'confirmed')`,
+    operation, admin.id, now, target.id, target.author_id),
+  ]
+  if (target.author_id) {
+    statements.push(
+      // Preserve earlier provisional appeal records, but issue a new right to appeal the final decision.
+      prepare(`UPDATE moderation_cases SET state = 'cleared', notice_at = ?, seen_at = NULL,
+        appeal_result = COALESCE(appeal_result, 'rejected'), appeal_resolved_at = COALESCE(appeal_resolved_at, ?),
+        appeal_explanation = COALESCE(appeal_explanation, '管理者が違反を確定しました。確定した判断には改めて異議を申し立てられます。')
+        WHERE post_id IN (${decided}) AND state = 'pending' AND appealed_at IS NOT NULL`, now, now, operation),
+      prepare(`UPDATE moderation_cases SET state = 'confirmed', rule = ?, explanation = ?, confirmed_at = ?,
+        confirmation_id = ?, notice_at = ?, seen_at = NULL
+        WHERE post_id IN (${decided}) AND state = 'pending'`, rule, explanation, now, operation, now, operation),
+      prepare(`INSERT INTO moderation_cases(id, post_id, author_id, post_created_at, state, rule, explanation, confirmed_at, confirmation_id, notice_at)
+        SELECT ?, p.id, p.author_id, p.created_at, 'confirmed', ?, ?, ?, ?, ? FROM posts p
+        WHERE p.id IN (${decided}) AND NOT EXISTS (SELECT 1 FROM moderation_cases WHERE confirmation_id = ?)`,
+      operation.replaceAll('-', ''), rule, explanation, now, operation, now, operation, operation),
+    )
+    if (restrictionDays !== undefined) {
+      statements.push(
+        prepare(`INSERT INTO moderation_posting_restrictions (id, case_id, author_id, explanation, starts_at, expires_at)
+          SELECT ?, id, author_id, ?, ?, ? FROM moderation_cases WHERE confirmation_id = ?`,
+        operation, explanation, now, now + restrictionDays * 86400000, operation),
+        prepare(`INSERT INTO audit SELECT ?, ?, 'restrict_posting', case_id, ?
+          FROM moderation_posting_restrictions WHERE id = ?`, crypto.randomUUID(), admin.id, now, operation),
+      )
+    }
+  }
+  statements.push(
+    prepare(`UPDATE posts SET status = 'hidden',
+      hidden_reason = CASE WHEN status = 'hidden' AND hidden_reason IS NOT 'report_timeout' THEN hidden_reason ELSE 'report_violation' END,
+      updated_at = ?, hide_at = NULL, moderation_reason = '管理者が違反を確認'
+      WHERE id IN (${decided})`, now, operation),
+    prepare(`UPDATE reports SET active = 0, resolution = 'accepted', resolved_at = ?, decision_batch_id = ?
+      WHERE post_id IN (${decided}) AND active = 1`, now, operation, operation),
+  )
+  const [recorded] = await c.env.DB.batch(statements)
+  if (!recorded.meta.changes) throw moderationConflict()
+  return c.json({ ok: true })
+})
+
+app.post('/api/admin/moderation/reports/:id/clear', async c => {
+  const admin = await requireAdmin(c)
+  const id = parse(idSchema, c.req.param('id'))
+  const now = Date.now()
+  const operation = crypto.randomUUID()
+  const prepare = (query: string, ...args: unknown[]) => c.env.DB.prepare(query).bind(...args)
+  const decided = 'SELECT target FROM audit WHERE id = ?'
+  const [recorded] = await c.env.DB.batch([
+    prepare(`INSERT INTO audit SELECT ?, ?, 'clear_report_group', r.post_id, ? FROM reports r
+      WHERE r.id = ? AND EXISTS (SELECT 1 FROM reports WHERE post_id = r.post_id AND active = 1)`,
+    operation, admin.id, now, id),
+    prepare(`UPDATE reports SET active = 0, resolution = 'rejected', resolved_at = ?, clear_batch_id = ?, decision_batch_id = ?
+      WHERE post_id IN (${decided}) AND active = 1`, now, operation, operation, operation),
+    prepare(`UPDATE ai_reviews SET state = 'superseded', finished_at = ?
+      WHERE post_id IN (${decided}) AND kind = 'report' AND state IN ('queued', 'running')`, now, operation),
+    // Restore only report-imposed visibility changes, never override an independent moderation hold.
+    prepare(`UPDATE posts AS p SET
+      status = CASE WHEN status = 'hidden' THEN 'public' ELSE status END,
+      hidden_reason = NULL, hide_at = NULL, moderation_reason = NULL, updated_at = ?
+      WHERE p.id IN (${decided}) AND (${canRestoreReportVisibility})`, now, operation),
+    prepare(`UPDATE moderation_cases SET state = 'cleared', notice_at = ?,
+      seen_at = NULL, appeal_result = CASE WHEN appealed_at IS NOT NULL AND appeal_resolved_at IS NULL THEN 'accepted' ELSE appeal_result END,
+      appeal_resolved_at = CASE WHEN appealed_at IS NOT NULL THEN COALESCE(appeal_resolved_at, ?) END,
+      appeal_explanation = CASE WHEN appealed_at IS NOT NULL AND appeal_resolved_at IS NULL
+        THEN '通報の確認が終了し、違反は認定されませんでした。' ELSE appeal_explanation END
+      WHERE post_id IN (${decided}) AND state = 'pending'`, now, now, operation),
+  ])
+  if (!recorded.meta.changes) throw moderationConflict()
+  return c.json({ ok: true })
+})
+
+app.post('/api/admin/moderation/reports/:id/reopen', async c => {
+  const admin = await requireAdmin(c)
+  const id = parse(idSchema, c.req.param('id'))
+  const { batchId } = await input(c, z.object({ batchId: z.uuid() }))
+  const now = Date.now()
+  const operation = crypto.randomUUID()
+  const [recorded, reopened] = await c.env.DB.batch([
+    c.env.DB.prepare(`INSERT INTO audit SELECT ?, ?, 'reopen_report_group', p.id, ?
+      FROM reports r JOIN posts p ON p.id = r.post_id JOIN audit a ON a.id = ?
+      WHERE r.id = ? AND (${canReopenReportBatch}) AND (${countClearedReportBatch}) > 0`)
+      .bind(operation, admin.id, now, batchId, id),
+    c.env.DB.prepare(`UPDATE reports SET active = 1, resolution = NULL, resolved_at = NULL
+      WHERE post_id IN (SELECT target FROM audit WHERE id = ?) AND clear_batch_id = ? AND active = 0
+        AND resolution = 'rejected' AND resolved_at = (SELECT created_at FROM audit WHERE id = ?)`)
+      .bind(operation, batchId, batchId),
+  ])
+  if (!recorded.meta.changes) throw moderationConflict()
+  return c.json({ ok: true, reopened: reopened.meta.changes })
+})
+
+app.post('/api/admin/moderation/cases/:id/restrict', async c => {
+  const admin = await requireAdmin(c)
+  const id = parse(moderationId, c.req.param('id'))
+  const { days, explanation } = await input(c, z.object({ days: z.number().int().min(1).max(365), explanation: moderationText }))
+  const now = Date.now()
+  const operation = crypto.randomUUID()
+  const target = await c.env.DB.prepare(`
+    SELECT u.email FROM moderation_cases m JOIN user u ON u.id = m.author_id
+    WHERE m.id = ? AND m.state = 'confirmed' AND u.email_verified = 1`
+  ).bind(id).first<{ email: string }>()
+  if (!target) throw moderationConflict()
+  if (isAdmin(c, target.email)) throw originError()
+  const [, result] = await c.env.DB.batch([
+    c.env.DB.prepare(`
+      INSERT INTO moderation_posting_restrictions (id, case_id, author_id, explanation, starts_at, expires_at)
+      SELECT ?, id, author_id, ?, ?, ? FROM moderation_cases
+      WHERE id = ? AND state = 'confirmed' AND (appealed_at IS NULL OR appeal_resolved_at IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM moderation_posting_restrictions WHERE case_id = ? AND ended_at IS NULL AND expires_at > ?)
+    `).bind(operation, explanation, now, now + days * 86400000, id, id, now),
+    c.env.DB.prepare(`UPDATE moderation_cases SET notice_at = ?, seen_at = NULL WHERE id = ?
+      AND EXISTS (SELECT 1 FROM moderation_posting_restrictions WHERE id = ?)`).bind(now, id, operation),
+    c.env.DB.prepare(`INSERT INTO audit SELECT ?, ?, 'restrict_posting', case_id, ?
+      FROM moderation_posting_restrictions WHERE id = ?`).bind(crypto.randomUUID(), admin.id, now, operation),
+  ])
+  if (!result.meta.changes) throw moderationConflict()
+  return c.json({ ok: true })
+})
+
+app.get('/api/admin/moderation/appeals', async c => {
+  await requireAdmin(c)
+  const offset = parse(moderationOffset, c.req.query('offset') || '0')
+  const { results } = await c.env.DB.prepare(`
+    SELECT ${moderationFields}, m.appeal_text, p.title AS post_title, p.body AS post_body FROM moderation_cases m LEFT JOIN posts p ON p.id = m.post_id
+    WHERE m.appealed_at IS NOT NULL AND m.appeal_resolved_at IS NULL
+    ORDER BY m.appealed_at, m.id LIMIT 31 OFFSET ?
+  `).bind(offset).all()
+  return c.json({ items: results.slice(0, 30), next: results.length > 30 ? offset + 30 : null })
+})
+
+function revocationEffects(c: RequestContext, selected: D1PreparedStatement[], cases: string, caseKey: string,
+  now: number, source: 'appeal' | 'admin', reason: string) {
+  const pendingAppeal = 'appealed_at IS NOT NULL AND appeal_resolved_at IS NULL'
+  selected.push(
+    c.env.DB.prepare(`UPDATE moderation_cases SET state = 'revoked', revoked_at = ?, revocation_source = ?, revocation_reason = ?,
+      notice_at = max(?, notice_at + 1), seen_at = NULL,
+      appeal_result = CASE WHEN ${pendingAppeal} THEN 'accepted' ELSE appeal_result END,
+      appeal_explanation = CASE WHEN ${pendingAppeal} THEN ? ELSE appeal_explanation END,
+      appeal_resolved_at = CASE WHEN ${pendingAppeal} THEN ? ELSE appeal_resolved_at END
+      WHERE state = 'confirmed' AND id IN (${cases})`).bind(now, source, reason, now, reason, now, caseKey),
+    c.env.DB.prepare(`UPDATE moderation_posting_restrictions SET ended_at = ?
+      WHERE case_id IN (${cases}) AND ended_at IS NULL AND expires_at > ?`).bind(now, caseKey, now),
+  )
+}
+
+app.post('/api/admin/moderation/reports/:id/undo', async c => {
+  const admin = await requireAdmin(c)
+  const id = parse(idSchema, c.req.param('id'))
+  const { batchId, explanation } = await input(c, z.object({ batchId: z.string().min(1).max(128), explanation: moderationText }))
+  const now = Date.now()
+  const operation = crypto.randomUUID()
+  const prepare = (sql: string, ...args: unknown[]) => c.env.DB.prepare(sql).bind(...args)
+  const statements = [
+    prepare(`INSERT INTO report_decision_undos
+      SELECT ?, closed.post_id, ?, ?, ?, max(CASE WHEN closed.resolution = 'accepted' THEN 1 ELSE 0 END),
+        max(closed.resolved_at), json_group_array(closed.id), ?
+      FROM reports anchor JOIN reports closed ON closed.post_id = anchor.post_id
+      WHERE anchor.id = ? AND closed.active = 0 AND coalesce(closed.decision_batch_id, closed.id) = ?
+      GROUP BY closed.post_id`, operation, batchId, admin.id, explanation, now, id, batchId),
+  ]
+  const caseIds = `SELECT m.id FROM report_decision_undos d JOIN moderation_cases m
+    ON m.confirmation_id = d.batch_id AND m.post_id = d.post_id WHERE d.id = ? AND d.accepted = 1`
+  revocationEffects(c, statements, caseIds, operation, now, 'admin', explanation)
+  statements.push(
+    prepare(`UPDATE posts AS p SET status = 'public', hide_at = NULL, hidden_reason = NULL, moderation_reason = NULL, updated_at = ?
+      WHERE EXISTS (SELECT 1 FROM report_decision_undos d WHERE d.id = ? AND d.post_id = p.id
+        AND (${canRepublishUndoneDecision}))`, now, operation),
+    prepare(`UPDATE reports SET active = 1, resolution = NULL, resolved_at = NULL,
+      decision_batch_id = coalesce(decision_batch_id, id)
+      WHERE active = 0 AND id IN (SELECT value FROM report_decision_undos d, json_each(d.report_ids) WHERE d.id = ?)`, operation),
+  )
+  const [recorded, revoked, , published, reopened] = await c.env.DB.batch(statements)
+  if (!recorded.meta.changes) throw moderationConflict()
+  return c.json({ ok: true, reopened: reopened.meta.changes, republished: Boolean(published.meta.changes), revoked: Boolean(revoked.meta.changes) })
+})
+
+async function revokeViolation(c: RequestContext, id: string, actorId: string, source: 'appeal' | 'admin', reason: string) {
+  const now = Date.now()
+  const operation = crypto.randomUUID()
+  const decided = 'SELECT target FROM audit WHERE id = ?'
+  const statements = [
+    c.env.DB.prepare(`INSERT INTO audit SELECT ?, ?, ?, id, ? FROM moderation_cases
+      WHERE id = ? AND state = 'confirmed' AND (? = 'admin' OR (appealed_at IS NOT NULL AND appeal_resolved_at IS NULL))`)
+      .bind(operation, actorId, source === 'appeal' ? 'appeal:accepted' : 'revoke_violation', now, id, source),
+  ]
+  revocationEffects(c, statements, decided, operation, now, source, reason)
+  statements.push(c.env.DB.prepare(`UPDATE posts AS p SET status = 'public', hide_at = NULL, hidden_reason = NULL, moderation_reason = NULL, updated_at = ?
+      WHERE p.id IN (SELECT post_id FROM moderation_cases WHERE id IN (${decided}))
+        AND (${canRepublishRevokedViolation})`).bind(now, operation))
+  const [recorded, , , published] = await c.env.DB.batch(statements)
+  if (!recorded.meta.changes) throw moderationConflict()
+  return c.json({ ok: true, republished: Boolean(published.meta.changes) })
+}
+
+app.post('/api/admin/moderation/cases/:id/revoke', async c => {
+  const admin = await requireAdmin(c)
+  const id = parse(moderationId, c.req.param('id'))
+  const { explanation } = await input(c, z.object({ explanation: moderationText }))
+  return revokeViolation(c, id, admin.id, 'admin', explanation)
+})
+
+app.post('/api/admin/moderation/appeals/:id', async c => {
+  const admin = await requireAdmin(c)
+  const id = parse(moderationId, c.req.param('id'))
+  const { result, explanation } = await input(c, z.object({ result: z.enum(['accepted', 'rejected']), explanation: moderationText }))
+  if (result === 'accepted') {
+    const state = await c.env.DB.prepare('SELECT state FROM moderation_cases WHERE id = ?').bind(id).first('state')
+    if (state === 'confirmed') return revokeViolation(c, id, admin.id, 'appeal', explanation)
+  }
+  const now = Date.now()
+  const pendingAppeal = 'appealed_at IS NOT NULL AND appeal_resolved_at IS NULL'
+  const allowed = `${pendingAppeal} AND (? = 'rejected' OR state = 'pending')`
+  const [, resolved] = await c.env.DB.batch([
+    c.env.DB.prepare(`INSERT INTO audit SELECT ?, ?, ?, id, ? FROM moderation_cases WHERE id = ? AND ${allowed}`)
+      .bind(crypto.randomUUID(), admin.id, `appeal:${result}`, now, id, result),
+    c.env.DB.prepare(`UPDATE moderation_cases SET appeal_result = ?, appeal_explanation = ?, appeal_resolved_at = ?,
+      notice_at = max(?, notice_at + 1), seen_at = NULL, state = CASE WHEN ? = 'accepted' THEN 'cleared' ELSE state END
+      WHERE id = ? AND ${allowed}`).bind(result, explanation, now, now, result, id, result),
+  ])
+  if (!resolved.meta.changes) throw moderationConflict()
+  return c.json({ ok: true })
 })
 
 app.post('/api/admin', async c => {
@@ -868,11 +1387,13 @@ app.post('/api/admin', async c => {
       return c.json({ ok: true })
     }
     case 'reopen_report': {
+      const eligible = `id = ? AND active = 0 AND clear_batch_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM moderation_cases WHERE post_id = reports.post_id AND state = 'confirmed')`
       const [, reopened] = await c.env.DB.batch([
         prepare(`INSERT INTO audit SELECT ?, ?, 'reopen_report', ?, ?
-          WHERE EXISTS (SELECT 1 FROM reports WHERE id = ? AND active = 0)`,
+          WHERE EXISTS (SELECT 1 FROM reports WHERE ${eligible})`,
         crypto.randomUUID(), admin.id, data.id, now, data.id),
-        prepare('UPDATE reports SET active = 1, resolution = NULL, resolved_at = NULL WHERE id = ? AND active = 0', data.id),
+        prepare(`UPDATE reports SET active = 1, resolution = NULL, resolved_at = NULL WHERE ${eligible}`, data.id),
       ])
       if (!reopened.meta.changes) throw new HTTPException(404, { message: '対象が見つからないか、操作できません。' })
       return c.json({ ok: true })
@@ -885,6 +1406,7 @@ app.post('/api/admin', async c => {
           AND (p.source != '' OR p.kind = 'ai') AND p.body != ''
           AND (p.kind != 'member' OR p.author_id IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM reports WHERE post_id = p.id AND active = 1)
+          AND NOT EXISTS (SELECT 1 FROM moderation_cases WHERE post_id = p.id AND state = 'confirmed')
       `).bind(data.id).first<{ id: string }>()
       if (!report) throw new HTTPException(409, { message: '対応済みの通報がなく、公開可能な投稿のみ再公開できます。' })
       const [, published, rejected] = await c.env.DB.batch([
@@ -897,7 +1419,8 @@ app.post('/api/admin', async c => {
             AND (kind = 'official' OR reviewed_version = content_version)
             AND (source != '' OR kind = 'ai') AND body != ''
             AND (kind != 'member' OR author_id IS NOT NULL)
-            AND NOT EXISTS (SELECT 1 FROM reports WHERE post_id = posts.id AND active = 1)`,
+            AND NOT EXISTS (SELECT 1 FROM reports WHERE post_id = posts.id AND active = 1)
+            AND NOT EXISTS (SELECT 1 FROM moderation_cases WHERE post_id = posts.id AND state = 'confirmed')`,
         now, report.id),
         prepare(`UPDATE reports SET resolution = 'rejected', resolved_at = ?
           WHERE id = ? AND active = 0
@@ -918,6 +1441,9 @@ app.post('/api/admin', async c => {
         now, data.id)]
       break
     case 'publish': {
+      if (await prepare("SELECT 1 FROM moderation_cases WHERE post_id = ? AND state = 'confirmed'", data.id).first()) {
+        throw new HTTPException(409, { message: '確定した違反を取り消してから再公開してください。' })
+      }
       const reviewed = await c.env.DB.prepare("SELECT 1 FROM posts WHERE id = ? AND (kind = 'official' OR reviewed_version = content_version)").bind(data.id).first()
       if (!reviewed) {
         const [, queued] = await c.env.DB.batch([
@@ -935,7 +1461,7 @@ app.post('/api/admin', async c => {
         throw new HTTPException(409, { message: '審査に合格した版のみ公開できます。' })
       }
       changes = [
-        prepare("UPDATE posts SET status = 'public', hidden_reason = NULL, updated_at = ?, hide_at = NULL, moderation_reason = NULL WHERE id = ? AND status != 'deleted' AND (kind = 'official' OR reviewed_version = content_version) AND (source != '' OR kind = 'ai') AND body != '' AND (kind != 'member' OR author_id IS NOT NULL)", now, data.id),
+        prepare("UPDATE posts SET status = 'public', hidden_reason = NULL, updated_at = ?, hide_at = NULL, moderation_reason = NULL WHERE id = ? AND status != 'deleted' AND (kind = 'official' OR reviewed_version = content_version) AND (source != '' OR kind = 'ai') AND body != '' AND (kind != 'member' OR author_id IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM moderation_cases WHERE post_id = posts.id AND state = 'confirmed')", now, data.id),
         prepare("UPDATE reports SET active = 0, resolution = 'rejected', resolved_at = ? WHERE post_id = ? AND active = 1 AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND status = 'public' AND hide_at IS NULL AND (kind = 'official' OR reviewed_version = content_version))", now, data.id, data.id),
       ]
       break

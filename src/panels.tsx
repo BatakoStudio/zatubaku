@@ -1,8 +1,9 @@
-import { adminSections, adminSectionLabels, submissionNotificationMaxAttempts,
-  submissionNotificationWindowMs, type AdminSection } from './admin-sections'
+import { adminSections, adminSectionLabels, defaultReportSort, reportQueueLabels, reportQueues, submissionNotificationMaxAttempts,
+  submissionNotificationWindowMs, type AdminSection, type ReportQueue, type ReportSort } from './admin-sections'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowLeft, ArrowUpRight, ChevronLeft, ChevronRight, Clock, Cloud, ExternalLink, Fingerprint, Flag, Ghost, History, Mail, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
 import { api, ApiError, auth, type Config, type ModerationMatch, type Viewer } from './client'
+import { AdminAppeals, ReportDecisionHistory, ReportModeration, type ReportUndoBatch } from './moderation-panels'
 import { categories, limits, reportReasons, type Card, type OwnPost, type Post } from './content'
 import { AiBadge, BakuProfile, BiteIcon, Category, CloudShape, Modal, ReleasedCloud, Turnstile } from './ui'
 
@@ -111,8 +112,14 @@ function AdminPostTaxonomy({ category, tags }: { category: string | null; tags: 
   </div>
 }
 
-function adminPostKindLabel(kind: string | null) {
-  return kind === 'member' ? 'ユーザー投稿' : kind === 'ai' ? 'AI生成' : kind === 'official' ? '公式コンテンツ' : '投稿なし'
+const adminPostKindLabels = { ai: 'AI生成', official: '公式投稿', member: 'ユーザー投稿' }
+
+function AdminPostTitle({ kind, title }: { kind: string | null; title: string }) {
+  const known = kind === 'ai' || kind === 'official' || kind === 'member' ? kind : null
+  return <span className="admin-case-title">
+    {known && <span className="admin-badge admin-post-kind" data-kind={known}>{adminPostKindLabels[known]}</span>}
+    <strong>{title}</strong>
+  </span>
 }
 
 function reportHideDeadline(report: { post_status: string | null; post_hide_at: number | null }) {
@@ -626,6 +633,7 @@ export function PostsPanel() {
         setEdit('new')
       }}><Plus size={18} aria-hidden />新しい雑学</button>}
     </div>
+    <p><a className="text-link" href="#mine/moderation">投稿のお知らせ・違反履歴</a></p>
     <Notice text={action.message} />
     {edit ? <form className="panel form post-editor" key={current?.id ?? 'new'} noValidate onSubmit={save}
       onChange={() => { setLimitOverrideSubmission(null); action.clear() }}>
@@ -694,7 +702,8 @@ export function PostsPanel() {
         const moderated = post.status === 'hidden' || (post.hideAt !== null && post.hideAt <= Date.now())
         const reviewContent = post.review && post.review.state !== 'approved' ? post.review.payload : null
         const waitingForReview = post.review && ['queued', 'running'].includes(post.review.state)
-        const statusLabel = moderated ? '非公開'
+        const autoHidden = post.hiddenReason === 'report_timeout' || (post.status === 'public' && moderated)
+        const statusLabel = autoHidden ? '通報による一時非表示・確認待ち' : moderated ? '非公開'
           : post.status === 'public' ? '公開中' : waitingForReview ? '審査中' : '下書き'
         return <li className="panel post-card" key={post.id}>
           <div className="detail-meta"><Category name={post.category} />
@@ -748,6 +757,7 @@ export function PostsPanel() {
             {!moderated && post.hideAt ? ` · 非公開予定 ${new Date(post.hideAt).toLocaleString('ja-JP')}` : ''}</p>}
           <div className="detail-actions">
             {post.status === 'public' && !moderated && <a className="button secondary" href={`#post/${post.id}`}>公開ページを見る</a>}
+            {autoHidden && <a className="button secondary" href="#mine/moderation">非表示のお知らせを確認</a>}
             <button className="button secondary" disabled={moderated || post.hideAt !== null} onClick={() => {
               setModerationMatches([])
               action.clear()
@@ -844,10 +854,6 @@ const adminArticleStates: Record<string, string> = {
   generation_queued: '生成待ち', generation_running: '生成中', generation_failed: '生成失敗', generation_skipped: '生成見送り', generation_generated: '生成済み',
 }
 
-const reportResolutionLabels: Record<string, string> = {
-  accepted: '通報を受け入れ', rejected: '通報を却下',
-}
-
 type AdminData = {
   posts: { id: string; title: string; body: string; source: string; kind: string; status: string; author_id: string | null; hide_at: number | null; can_publish: number | null; has_review: number;
     has_article: number; review_state: string | null; review_reason: string | null; review_error: string | null;
@@ -856,19 +862,18 @@ type AdminData = {
     review_title: string | null; review_body: string | null; review_source: string | null
     category: string; tags: string; review_category: string | null; review_tags: string | null }[]
   reports: {
-    id: string; post_id: string; reason: keyof typeof reportReasons; active: number
-    resolution: 'accepted' | 'rejected' | null; resolved_at: number | null; created_at: number
-    notified_at: number | null; notification_attempts: number
+    id: string; post_id: string; report_count: number; active: number
+    reasons: string; accepted: number; rejected: number; resolved_at: number | null; created_at: number; first_report_at: number
     post_title: string | null; post_body: string | null; post_kind: string | null
     post_status: string | null; author_id: string | null; post_category: string | null
-    post_tags: string | null; post_source: string | null; post_hide_at: number | null
-    post_can_publish: number | null; active_report_count: number | null
+    post_tags: string | null; post_source: string | null; post_hide_at: number | null; has_violation: number; violation_revoked: number; clear_will_restore: number; undo_batches: string | null
   }[]
   claims: { id: string; post_link: string; email: string; details: string; created_at: number; completed_at: number | null; notified_at: number | null; notification_attempts: number }[]
   inquiries: { id: string; email: string; subject: string; body: string; created_at: number; completed_at: number | null; notified_at: number | null; notification_attempts: number }[]
   settings: { name: string; value: number }[]
   authors: { author_id: string }[]
   pendingCounts?: Partial<Record<AdminSection, number>>
+  reportQueueCounts?: Record<ReportQueue, number>
   next: number | null
 }
 
@@ -1012,6 +1017,12 @@ function AiOperations({ onRun }: { onRun: () => Promise<void> }) {
 }
 
 const adminPageSize = 30
+const defaultReportFilters = {
+  reportHandling: 'needs_review',
+  reportState: 'all',
+  reportSort: defaultReportSort('needs_review'),
+}
+
 
 type AdminConfirmation = { action: string; id: string; text: string; confirmLabel?: string }
 
@@ -1019,19 +1030,22 @@ export function AdminPanel({ section }: { section: AdminSection }) {
   const [data, setData] = useState<AdminData>()
   const [offset, setOffset] = useState(0)
   const pageStart = useRef<HTMLElement>(null)
+  const reportHeading = useRef<HTMLHeadingElement>(null)
   const [postKind, setPostKind] = useState('all')
   const [postState, setPostState] = useState('all')
   const [postSort, setPostSort] = useState('updated')
-  const [reportHandling, setReportHandling] = useState('needs_review')
-  const [reportPostState, setReportPostState] = useState('all')
+  const [reportHandling, setReportHandling] = useState<string>(defaultReportFilters.reportHandling)
+  const [reportQueue, setReportQueue] = useState<ReportQueue>('member')
+  const [reportSort, setReportSort] = useState<ReportSort>(defaultReportFilters.reportSort)
+  const [reportPostState, setReportPostState] = useState<string>(defaultReportFilters.reportState)
   const [submissionHandling, setSubmissionHandling] = useState('open')
-  const [reportDecision, setReportDecision] = useState<{
-    id: string; decision: 'accept' | 'reject' | null; alreadyHidden: boolean; unavailable: boolean
-  } | null>(null)
+  const [openReport, setOpenReport] = useState<string | null>(null)
+  const [reportResult, setReportResult] = useState('')
+  const [appealRefresh, setAppealRefresh] = useState(0)
   const [confirmation, setConfirmation] = useState<AdminConfirmation | null>(null)
   const action = useAction()
   async function load(page = offset, filters?: Partial<{
-    kind: string; state: string; sort: string; reportHandling: string; reportState: string
+    kind: string; state: string; sort: string; reportHandling: string; reportState: string; reportSort: ReportSort; reportQueue: ReportQueue
     submissionHandling: string
   }>, retreatIfEmpty = false): Promise<void> {
     const params = new URLSearchParams({ section, offset: String(page) })
@@ -1042,7 +1056,9 @@ export function AdminPanel({ section }: { section: AdminSection }) {
     }
     if (section === 'reports') {
       params.set('reportHandling', filters?.reportHandling ?? reportHandling)
+      params.set('reportQueue', filters?.reportQueue ?? reportQueue)
       params.set('reportState', filters?.reportState ?? reportPostState)
+      params.set('reportSort', filters?.reportSort ?? reportSort)
     }
     if (section === 'claims' || section === 'inquiries') {
       params.set(section === 'claims' ? 'claimHandling' : 'inquiryHandling', filters?.submissionHandling ?? submissionHandling)
@@ -1070,6 +1086,7 @@ export function AdminPanel({ section }: { section: AdminSection }) {
 
   function turnPage(page: number) {
     void action.run(async () => {
+      setOpenReport(null)
       await load(page)
       pageStart.current?.scrollIntoView({ block: 'start', behavior: 'instant' })
     })
@@ -1079,7 +1096,6 @@ export function AdminPanel({ section }: { section: AdminSection }) {
     void action.run(async () => {
       await api('admin', 'POST', { action: operation, id, value })
       setConfirmation(null)
-      setReportDecision(null)
       await load(offset, undefined, true)
     }, '変更を保存しました。')
   }
@@ -1097,7 +1113,7 @@ export function AdminPanel({ section }: { section: AdminSection }) {
         const count = data?.pendingCounts?.[item] ?? 0
         return <a key={item} className={`button ${item === section ? 'primary' : 'secondary'}`}
           href={`#admin/${item}`} aria-current={item === section ? 'page' : undefined}
-          aria-label={count > 0 ? `${label}、未対応 ${count}件` : undefined}>
+          aria-label={count > 0 ? `${label}、${item === 'reports' ? 'ユーザー投稿の確認待ち' : '未対応'} ${count}件` : undefined}>
           {label}
           {count > 0 && <span className="admin-section-count" aria-hidden="true">{count}</span>}
         </a>
@@ -1146,7 +1162,7 @@ export function AdminPanel({ section }: { section: AdminSection }) {
             const kind = event.currentTarget.value
             setPostKind(kind)
             void action.run(() => load(0, { kind }))
-          }}><option value="all">すべて</option><option value="ai">AI生成</option><option value="member">ユーザー投稿</option><option value="official">公式コンテンツ</option></select></label>
+          }}><option value="all">すべて</option><option value="ai">{adminPostKindLabels.ai}</option><option value="member">{adminPostKindLabels.member}</option><option value="official">{adminPostKindLabels.official}</option></select></label>
           <label>状態<select value={postState} disabled={action.busy} onChange={event => {
             const state = event.currentTarget.value
             setPostState(state)
@@ -1202,11 +1218,10 @@ export function AdminPanel({ section }: { section: AdminSection }) {
                       {adminArticleStates[post.review_state] ?? post.review_state}
                     </span>}
                   </span>
-                  <strong>{post.title || (post.has_article ? '取り下げられたコンテンツ' : 'コンテンツ未作成のAI生成記録')}</strong>
+                  <AdminPostTitle kind={post.kind} title={post.title || (post.has_article ? '取り下げられたコンテンツ' : 'コンテンツ未作成のAI生成記録')} />
                   {!!post.has_article && <>
                     <span className="admin-case-summary-copy">{post.body || '本文はありません。'}</span>
                     <AdminPostTaxonomy category={post.category} tags={postTags} />
-                    <span className="admin-case-subtitle">投稿種別 · {adminPostKindLabel(post.kind)}</span>
                   </>}
                 </span>
                 <time dateTime={new Date(post.activity_at).toISOString()}>{new Date(post.activity_at).toLocaleString('ja-JP')}</time>
@@ -1286,81 +1301,113 @@ export function AdminPanel({ section }: { section: AdminSection }) {
         </div>
       </div>}
       {section === 'reports' && <div className="panel form admin-panel">
-        <h2>通報</h2>
+        <h2 ref={reportHeading} tabIndex={-1}>通報</h2>
+        <div className="report-queue-selector" role="group" aria-label="通報の投稿種別">
+          {reportQueues.map(queue => {
+            const count = data.reportQueueCounts?.[queue] ?? 0
+            return <button key={queue} className={`button ${queue === reportQueue ? 'primary' : 'secondary'}`}
+              type="button" disabled={action.busy} aria-pressed={queue === reportQueue}
+              aria-label={`${reportQueueLabels[queue]}、確認待ち ${count}件`} onClick={() => {
+                setOpenReport(null)
+                setReportResult('')
+                setReportQueue(queue)
+                setReportHandling(defaultReportFilters.reportHandling)
+                setReportPostState(defaultReportFilters.reportState)
+                setReportSort(defaultReportFilters.reportSort)
+                void action.run(() => load(0, { ...defaultReportFilters, reportQueue: queue }))
+              }}>
+              {reportQueueLabels[queue]} <span className="admin-section-count" aria-hidden="true">{count}</span>
+            </button>
+          })}
+        </div>
+        <p className="fine">数字は、確認待ちの投稿数です。</p>
+        {reportResult && <p className="fine" role="status">{reportResult}</p>}
         <div className="article-filters">
           <label>対応状態<select value={reportHandling} disabled={action.busy} onChange={event => {
             const handling = event.currentTarget.value
+            setOpenReport(null)
+            setReportResult('')
+            const sort = defaultReportSort(handling)
             setReportHandling(handling)
-            void action.run(() => load(0, { reportHandling: handling }))
+            setReportSort(sort)
+            void action.run(() => load(0, { reportHandling: handling, reportSort: sort }))
           }}>
-            <option value="all">すべて</option>
             <option value="needs_review">管理者確認待ち</option>
             <option value="reviewed">管理者確認済み</option>
-            <option value="accepted">通報を受け入れ</option>
-            <option value="rejected">通報を却下</option>
-            <option value="unknown">対応内容未記録</option>
+            <option value="all">すべて</option>
           </select></label>
           <label>投稿状態<select value={reportPostState} disabled={action.busy} onChange={event => {
             const state = event.currentTarget.value
+            setOpenReport(null)
+            setReportResult('')
             setReportPostState(state)
             void action.run(() => load(0, { reportState: state }))
           }}>
             <option value="all">すべて</option>
-            <option value="report_scheduled">通報による自動非表示予定</option>
-            <option value="report_hidden">通報による自動非表示済み</option>
-            <option value="hidden">管理者による非公開</option>
+            <option value="report_scheduled">自動非表示予定</option>
+            <option value="report_hidden">自動非表示済み</option>
+            <option value="hidden">非公開</option>
             <option value="public">公開中</option>
             <option value="deleted">削除済み</option>
             <option value="missing">対象投稿なし</option>
           </select></label>
+          <label>並び順<select aria-label="並び順" value={reportSort} disabled={action.busy} onChange={event => {
+            const sort = event.currentTarget.value as ReportSort
+            setOpenReport(null)
+            setReportResult('')
+            setReportSort(sort)
+            void action.run(() => load(0, { reportSort: sort }))
+          }}>
+            <option value="oldest">受付が古い順</option>
+            <option value="newest">通報が新しい順</option>
+            {reportHandling !== 'needs_review' && <option value="resolved">対応が新しい順</option>}
+          </select></label>
         </div>
         {!data.reports.length && <p className="admin-empty">{reportHandling === 'needs_review' && reportPostState === 'all'
-          ? '管理者確認待ちの通報はありません。' : '条件に一致する通報はありません。'}</p>}
+          ? `${reportQueueLabels[reportQueue]}に確認待ちの通報はありません。` : '条件に一致する通報はありません。'}</p>}
         <div className="admin-case-list">
           {data.reports.map(report => {
             const postTags = parsePostTags(report.post_tags)
-            const hideDeadline = reportHideDeadline(report)
-            const hasActiveReports = (report.active_report_count ?? 0) > 0
-            const notificationStatus = report.notified_at !== null
-              ? { label: 'メール通知済み', status: 'public', description: '管理者へのメール通知は送信済みです。' }
-              : report.notification_attempts >= 5
-                ? { label: '自動再送停止', status: 'failed', description: 'メール送信が5回失敗したため、自動再送を停止しました。' }
-                : report.created_at <= Date.now() - 23 * 3_600_000
-                  ? { label: '自動再送停止', status: 'failed', description: '受付から23時間を過ぎたため、自動通知の対象外です。' }
-                  : { label: 'メール通知待ち', status: 'queued', description: '管理者へのメール通知を再試行中です。' }
-            return <details className="admin-case" key={report.id}>
-              <summary>
+            const deadline = reportHideDeadline(report)
+            const reasons = Object.entries(JSON.parse(report.reasons) as Record<string, number>)
+              .sort((a, b) => b[1] - a[1])
+            const undoBatches = JSON.parse(report.undo_batches ?? '[]') as ReportUndoBatch[]
+            const open = openReport === report.post_id
+            const statusLabel = report.post_status ? (adminArticleStates[report.post_status] ?? report.post_status) : '投稿なし'
+            const listTime = reportSort === 'oldest' ? report.first_report_at
+              : reportSort === 'resolved' ? report.resolved_at ?? report.created_at : report.created_at
+            const listTimeLabel = reportSort === 'resolved' && report.resolved_at !== null ? '対応' : '受付'
+            return <details className="admin-case" key={report.post_id} open={open}>
+              <summary onClick={event => {
+                event.preventDefault()
+                setOpenReport(open ? null : report.post_id)
+                setReportResult('')
+              }}>
                 <ChevronRight size={17} aria-hidden />
                 <span className="admin-case-heading">
+                  <AdminPostTitle kind={report.post_kind} title={report.post_title || '対象の投稿を特定できません'} />
                   <span className="admin-case-badges">
                     <span className="admin-badge" data-status={report.active ? 'rejected' : 'held'}>
-                      {report.active ? '管理者確認待ち' : '管理者確認済み'}
+                      {report.active ? `確認待ち ${report.active}件` : `対応済み ${report.report_count}件`}
                     </span>
-                    {!report.active && <span className="admin-badge"
-                      data-status={report.resolution === 'accepted' ? 'approved' : report.resolution === 'rejected' ? 'held' : 'failed'}>
-                      {report.resolution ? reportResolutionLabels[report.resolution] : '対応内容未記録'}
-                    </span>}
-                    <span className="admin-badge" data-status="queued">{reportReasons[report.reason]}</span>
-                    <span className="admin-badge" data-status={notificationStatus.status} title={notificationStatus.description}>
-                      {notificationStatus.label}
-                    </span>
+                    <span className="admin-badge" data-status={report.post_status ?? 'failed'}>{statusLabel}</span>
+                    {report.has_violation === 1 ? <span className="admin-badge" data-status="rejected">違反確定</span>
+                      : report.violation_revoked === 1 && <span className="admin-badge" data-status="held">違反判定を取り消し</span>}
+                    {!report.active && undoBatches.some(batch => batch.outcome === 'rejected') && <span className="admin-badge" data-status="held">違反なし</span>}
+                    {!report.active && report.accepted > 0 && !report.has_violation && !report.violation_revoked &&
+                      <span className="admin-badge" data-status="held">通報を受理</span>}
                   </span>
-                  <strong>{report.post_title || '対象の投稿を特定できません'}</strong>
-                  <span className="admin-case-summary-copy">{report.post_body || '本文はありません。'}</span>
-                  <span className="admin-case-deadline" data-expired={hideDeadline.expired || undefined}>
-                    <span className="admin-case-deadline-state">{hideDeadline.label}</span>
-                    {hideDeadline.date && <span className="admin-case-deadline-date">
-                      <Clock size={14} aria-hidden />{hideDeadline.dateLabel} · {hideDeadline.date}
-                    </span>}
-                  </span>
-                  <AdminPostTaxonomy category={report.post_category} tags={postTags} />
-                  <span className="admin-case-subtitle">投稿種別 · {adminPostKindLabel(report.post_kind)}</span>
+                  <span className="admin-case-subtitle">{reasons.map(([reason, count]) =>
+                    `${reportReasons[reason as keyof typeof reportReasons] ?? reason} ${count}件`).join('・')}</span>
+                  {deadline.date && <span className="admin-case-deadline" data-expired={deadline.expired || undefined}>
+                    <Clock size={14} aria-hidden />{deadline.dateLabel} · {deadline.date}
+                  </span>}
                 </span>
-                <time dateTime={new Date(report.created_at).toISOString()}>
-                  {new Date(report.created_at).toLocaleString('ja-JP')}
+                <time dateTime={new Date(listTime).toISOString()}>
+                  {listTimeLabel} · {new Date(listTime).toLocaleString('ja-JP')}
                 </time>
               </summary>
-              <div className="admin-case-content">
+              {open && <div className="admin-case-content">
                 <div className="admin-field-grid">
                   <div className="admin-field admin-field-wide">
                     <span className="admin-case-label">対象の投稿内容</span>
@@ -1377,47 +1424,31 @@ export function AdminPanel({ section }: { section: AdminSection }) {
                   </div>
                 </div>
                 <div className="admin-case-meta">
-                  <span>投稿状態 <strong>{report.post_status ? adminArticleStates[report.post_status] ?? report.post_status : '投稿なし'}</strong></span>
-                  {!report.active && <span>管理者対応 <strong>{report.resolution ? reportResolutionLabels[report.resolution] : '内容未記録'}</strong></span>}
-                  {report.resolved_at !== null && <span>対応日時 <strong>{new Date(report.resolved_at).toLocaleString('ja-JP')}</strong></span>}
-                  <span>投稿ID <code>{report.post_id}</code></span>
-                  {report.author_id && <span>投稿者ID <code>{report.author_id}</code></span>}
-                  <span>通報ID <code>{report.id}</code></span>
+                  {!report.active && <span>対応内訳：受理 {report.accepted}件／違反なし・却下 {report.rejected}件
+                    {report.report_count > report.accepted + report.rejected && `／未記録 ${report.report_count - report.accepted - report.rejected}件`}</span>}
+                  {report.resolved_at !== null && <span>最終対応日時 <strong>{new Date(report.resolved_at).toLocaleString('ja-JP')}</strong></span>}
                 </div>
-                <div className="admin-case-actions">
-                  {report.active
-                    ? <button className="button secondary" onClick={() => setReportDecision({
-                      id: report.id,
-                      decision: null,
-                      alreadyHidden: report.post_status === 'hidden' || report.post_status === 'report_hidden',
-                      unavailable: report.post_status === null || report.post_status === 'deleted',
-                    })} disabled={action.busy}>通報への対応を選ぶ</button>
-                    : <>
-                      <button className="button secondary" disabled={action.busy} onClick={() => askConfirmation({
-                        action: 'reopen_report', id: report.id,
-                        text: '管理者対応を取り消して通報を確認待ちに戻しますか？投稿状態は維持します。',
-                      })}>対応を取り消して再確認待ちに戻す</button>
-                      {(report.post_status === 'hidden' || report.post_status === 'report_hidden') && <button
-                        className="button secondary"
-                        disabled={action.busy || report.post_can_publish !== 1 || hasActiveReports}
-                        onClick={() => askConfirmation({
-                          action: 'republish_report', id: report.id,
-                          text: report.resolution === 'rejected'
-                            ? 'この投稿を再公開しますか？'
-                            : '通報を却下として記録し、この投稿を再公開しますか？',
-                        })}>
-                        {hasActiveReports ? '未対応の通報があるため再公開できません'
-                          : report.post_can_publish !== 1 ? '投稿を再公開できません'
-                            : report.resolution === 'rejected' ? '投稿を再公開'
-                              : '通報を却下して再公開'}
-                      </button>}
-                    </>}
-                </div>
-              </div>
+                <ReportDecisionHistory key={report.id} reportId={report.id} />
+                <ReportModeration key={report.id} reportId={report.id} hasAuthor={Boolean(report.author_id)}
+                  available={report.post_status !== null && report.post_status !== 'deleted'} active={report.active}
+                  hasViolation={Boolean(report.has_violation)} postStatus={report.post_status}
+                  clearWillRestore={Boolean(report.clear_will_restore)}
+                  undoBatches={undoBatches}
+                  onChanged={message => {
+                    setOpenReport(null)
+                    setReportResult(message)
+                    setAppealRefresh(current => current + 1)
+                    void action.run(async () => {
+                      await load(offset, undefined, true)
+                      reportHeading.current?.focus()
+                    })
+                  }} />
+              </div>}
             </details>
           })}
         </div>
       </div>}
+      {section === 'reports' && reportQueue === 'member' && <AdminAppeals key={appealRefresh} />}
       {section === 'claims' && <div className="panel form admin-panel">
         <h2>権利侵害の申出</h2>
         {submissionFilter}
@@ -1565,40 +1596,6 @@ export function AdminPanel({ section }: { section: AdminSection }) {
     {confirmation && <Modal title={confirmation.text} onClose={() => setConfirmation(null)}>
       <Notice text={action.message} />
       <button className="button danger" disabled={action.busy} onClick={() => change(confirmation.action, confirmation.id)}>{confirmation.confirmLabel ?? '確定する'}</button>
-    </Modal>}
-    {reportDecision && <Modal title="通報への対応を選択" onClose={() => !action.busy && setReportDecision(null)}>
-      <p className="fine">受け入れるか却下するか、どちらか一方を選んで確定してください。</p>
-      <div className="report-decision-options">
-        <label className="report-decision-option">
-          <input type="radio" name="report-decision" checked={reportDecision.decision === 'accept'}
-            disabled={action.busy || reportDecision.unavailable}
-            onChange={() => setReportDecision(current => current ? { ...current, decision: 'accept' } : current)} />
-          <span>
-            <strong>{reportDecision.alreadyHidden ? '通報を受け入れて非公開を確定する' : '通報を受け入れて投稿を非公開にする'}</strong>
-            <small>{reportDecision.unavailable ? '対象投稿がないか削除済みのため選択できません。'
-              : '投稿を非公開にし、この通報を対応済みにします。'}</small>
-          </span>
-        </label>
-        <label className="report-decision-option">
-          <input type="radio" name="report-decision" checked={reportDecision.decision === 'reject'}
-            disabled={action.busy}
-            onChange={() => setReportDecision(current => current ? { ...current, decision: 'reject' } : current)} />
-          <span>
-            <strong>通報を却下する</strong>
-            <small>{reportDecision.alreadyHidden
-              ? '他に有効な通報がなければ、通報による非公開を解除します。管理者による非公開は維持します。'
-              : 'この通報を対応済みにします。'}</small>
-          </span>
-        </label>
-      </div>
-      <Notice text={action.message} />
-      <div className="detail-actions">
-        <button className="button secondary" disabled={action.busy} onClick={() => setReportDecision(null)}>キャンセル</button>
-        <button className="button primary" disabled={action.busy || reportDecision.decision === null}
-          onClick={() => change(reportDecision.decision === 'accept' ? 'hide_report' : 'dismiss', reportDecision.id)}>
-          選択した対応を確定
-        </button>
-      </div>
     </Modal>}
   </section>
 }

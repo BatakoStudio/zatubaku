@@ -17,3 +17,17 @@ export function getAdminSection(route: string): AdminSection | undefined {
 
 export const submissionNotificationWindowMs = 23 * 3_600_000
 export const submissionNotificationMaxAttempts = 5
+
+export const reportSorts = ['oldest', 'newest', 'resolved'] as const
+export type ReportSort = typeof reportSorts[number]
+
+export function defaultReportSort(handling: string): ReportSort {
+  return handling === 'needs_review' ? 'oldest' : handling === 'all' ? 'newest' : 'resolved'
+}
+
+export const reportQueues = ['member', 'editorial'] as const
+export type ReportQueue = typeof reportQueues[number]
+export const reportQueueLabels: Record<ReportQueue, string> = {
+  member: 'ユーザー投稿',
+  editorial: '公式・AI投稿',
+}

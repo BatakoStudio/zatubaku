@@ -50,7 +50,7 @@ type SubmissionKind = 'inquiry' | 'rights_claim' | 'report'
 
 function notificationSource(kind: SubmissionKind) {
   if (kind === 'inquiry') return { table: 'inquiries', section: 'inquiries', label: 'お問い合わせ', pending: 'completed_at IS NULL' }
-  if (kind === 'report') return { table: 'reports', section: 'reports', label: '通報', pending: 'active = 1' }
+  if (kind === 'report') return { table: 'reports', section: 'reports', label: '通報', pending: 'active = 1 AND clear_batch_id IS NULL AND decision_batch_id IS NULL' }
   return { table: 'rights_claims', section: 'claims', label: '権利侵害の申出', pending: 'completed_at IS NULL' }
 }
 
