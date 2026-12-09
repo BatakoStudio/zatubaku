@@ -999,25 +999,28 @@ app.get('/api/admin', async c => {
         count(DISTINCT CASE WHEN p.kind = 'member' THEN r.post_id END) AS reports,
         count(DISTINCT CASE WHEN p.kind IS NOT 'member' THEN r.post_id END) AS editorialReports,
         (SELECT count(*) FROM rights_claims WHERE completed_at IS NULL) AS claims,
-        (SELECT count(*) FROM inquiries WHERE completed_at IS NULL) AS inquiries
+        (SELECT count(*) FROM inquiries WHERE completed_at IS NULL) AS inquiries,
+        (SELECT count(*) FROM moderation_cases WHERE appealed_at IS NOT NULL AND appeal_resolved_at IS NULL) AS appeals
       FROM reports r LEFT JOIN posts p ON p.id = r.post_id WHERE r.active = 1
     `),
   }
   const selected = {
-    content: 'posts', reports: 'reportGroups', claims: 'claims',
+    content: 'posts', reports: 'reportGroups', appeals: null, claims: 'claims',
     inquiries: 'inquiries', accounts: 'authors', settings: 'settings',
   } as const
-  const keys: (keyof typeof queries)[] = section ? [selected[section]] : ['posts', 'reports', 'claims', 'settings', 'inquiries']
+  const listKey = section && selected[section]
+  const keys: (keyof typeof queries)[] = section ? (listKey ? [listKey] : []) : ['posts', 'reports', 'claims', 'settings', 'inquiries']
   if (section) keys.push('pendingCounts')
   const results = await c.env.DB.batch(keys.map(key => queries[key]))
   const rows = (key: keyof typeof queries) => results[keys.indexOf(key)]?.results ?? []
   const allPosts = rows('posts'), allReports = rows(section === 'reports' ? 'reportGroups' : 'reports'), claims = rows('claims'), inquiries = rows('inquiries')
   const pending = rows('pendingCounts')[0] as {
-    reports: number; editorialReports: number; claims: number; inquiries: number
+    reports: number; editorialReports: number; claims: number; inquiries: number; appeals: number
   } | undefined
   return c.json({ posts: allPosts.slice(0, 30), reports: allReports.slice(0, 30), claims: claims.slice(0, 30), settings: rows('settings'), inquiries: inquiries.slice(0, 30), authors: rows('authors'),
     pendingCounts: pending && { reports: pending.reports, claims: pending.claims, inquiries: pending.inquiries },
     reportQueueCounts: pending && { member: pending.reports, editorial: pending.editorialReports },
+    appealPendingCount: pending?.appeals,
     articleNext: allPosts.length > 30 ? articleOffset + 30 : null,
     next: Math.max(section === 'content' ? allPosts.length : 0, allReports.length, claims.length, inquiries.length) > 30 ? offset + 30 : null })
 })
@@ -1257,12 +1260,22 @@ app.post('/api/admin/moderation/cases/:id/restrict', async c => {
 app.get('/api/admin/moderation/appeals', async c => {
   await requireAdmin(c)
   const offset = parse(moderationOffset, c.req.query('offset') || '0')
-  const { results } = await c.env.DB.prepare(`
-    SELECT ${moderationFields}, m.appeal_text, p.title AS post_title, p.body AS post_body FROM moderation_cases m LEFT JOIN posts p ON p.id = m.post_id
-    WHERE m.appealed_at IS NOT NULL AND m.appeal_resolved_at IS NULL
-    ORDER BY m.appealed_at, m.id LIMIT 31 OFFSET ?
-  `).bind(offset).all()
-  return c.json({ items: results.slice(0, 30), next: results.length > 30 ? offset + 30 : null })
+  const handling = parse(z.enum(['open', 'completed', 'all']), c.req.query('handling') ?? 'open')
+  const [page, counts] = await c.env.DB.batch([
+    c.env.DB.prepare(`
+      SELECT ${moderationFields}, m.appeal_text, p.title AS post_title, p.body AS post_body,
+        CASE WHEN ${canRepublishRevokedViolation} THEN 1 ELSE 0 END AS can_republish
+      FROM moderation_cases m LEFT JOIN posts p ON p.id = m.post_id
+      WHERE m.appealed_at IS NOT NULL
+        AND (?1 = 'all' OR (?1 = 'open' AND m.appeal_resolved_at IS NULL)
+          OR (?1 = 'completed' AND m.appeal_resolved_at IS NOT NULL))
+      ORDER BY (m.appeal_resolved_at IS NOT NULL), m.appeal_resolved_at DESC, m.appealed_at ASC, m.id
+      LIMIT 31 OFFSET ?2
+    `).bind(handling, offset),
+    c.env.DB.prepare('SELECT count(*) AS pending_count FROM moderation_cases WHERE appealed_at IS NOT NULL AND appeal_resolved_at IS NULL'),
+  ])
+  return c.json({ items: page.results.slice(0, 30), next: page.results.length > 30 ? offset + 30 : null,
+    pendingCount: (counts.results[0] as { pending_count: number }).pending_count })
 })
 
 function revocationEffects(c: RequestContext, selected: D1PreparedStatement[], cases: string, caseKey: string,

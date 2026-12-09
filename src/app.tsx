@@ -232,7 +232,7 @@ export function App() {
           {route === 'mine' && (me ? <PostsPanel /> : <LoginLink />)}
           {route === 'mine/moderation' && (me ? <MyModeration onSeen={() => { void refreshMe().catch(() => {}) }} /> : <LoginLink />)}
           {adminSection && (me === undefined ? <p role="status">ログイン状態を確認しています…</p>
-            : me?.admin ? <AdminPanel section={adminSection} />
+            : me?.admin ? <AdminPanel key={adminSection} section={adminSection} />
               : me ? <section><h1>管理者権限が必要です</h1><a className="button primary" href="#sky">雑学の空に戻る</a></section>
                 : <LoginLink />)}
           {route === 'rights' && <RightsPanel config={config} />}

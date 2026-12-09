@@ -1,4 +1,4 @@
-import { adminSections, adminSectionLabels, defaultReportSort, reportQueueLabels, reportQueues, submissionNotificationMaxAttempts,
+import { adminSectionLabels, defaultReportSort, reportQueueLabels, reportQueues, submissionNotificationMaxAttempts,
   submissionNotificationWindowMs, type AdminSection, type ReportQueue, type ReportSort } from './admin-sections'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowLeft, ArrowUpRight, ChevronLeft, ChevronRight, Clock, Cloud, ExternalLink, Fingerprint, Flag, Ghost, History, Mail, LogIn, Plus, Settings, Share2, Trash2 } from 'lucide-react'
@@ -874,6 +874,7 @@ type AdminData = {
   authors: { author_id: string }[]
   pendingCounts?: Partial<Record<AdminSection, number>>
   reportQueueCounts?: Record<ReportQueue, number>
+  appealPendingCount?: number
   next: number | null
 }
 
@@ -1016,6 +1017,9 @@ function AiOperations({ onRun }: { onRun: () => Promise<void> }) {
   </div>
 }
 
+const adminInboxSections = ['reports', 'appeals', 'claims', 'inquiries'] as const
+const adminOtherSections = ['content', 'accounts', 'settings'] as const
+
 const adminPageSize = 30
 const defaultReportFilters = {
   reportHandling: 'needs_review',
@@ -1041,7 +1045,6 @@ export function AdminPanel({ section }: { section: AdminSection }) {
   const [submissionHandling, setSubmissionHandling] = useState('open')
   const [openReport, setOpenReport] = useState<string | null>(null)
   const [reportResult, setReportResult] = useState('')
-  const [appealRefresh, setAppealRefresh] = useState(0)
   const [confirmation, setConfirmation] = useState<AdminConfirmation | null>(null)
   const action = useAction()
   async function load(page = offset, filters?: Partial<{
@@ -1064,7 +1067,7 @@ export function AdminPanel({ section }: { section: AdminSection }) {
       params.set(section === 'claims' ? 'claimHandling' : 'inquiryHandling', filters?.submissionHandling ?? submissionHandling)
     }
     const result = await api<AdminData>(`admin?${params}`)
-    const rows = { content: result.posts, reports: result.reports, claims: result.claims,
+    const rows = { content: result.posts, reports: result.reports, appeals: [], claims: result.claims,
       inquiries: result.inquiries, accounts: result.authors, settings: result.settings }
     if (retreatIfEmpty && page > 0 && !rows[section].length) return load(Math.max(0, page - adminPageSize), filters)
     setData(result)
@@ -1107,18 +1110,37 @@ export function AdminPanel({ section }: { section: AdminSection }) {
 
   return <section ref={pageStart} className="admin-page">
     <PageHeading icon={<Settings size={24} />} title="運用管理" />
-    <nav className="admin-section-nav" aria-label="運用管理メニュー">
-      {adminSections.map(item => {
-        const label = adminSectionLabels[item]
-        const count = data?.pendingCounts?.[item] ?? 0
-        return <a key={item} className={`button ${item === section ? 'primary' : 'secondary'}`}
-          href={`#admin/${item}`} aria-current={item === section ? 'page' : undefined}
-          aria-label={count > 0 ? `${label}、${item === 'reports' ? 'ユーザー投稿の確認待ち' : '未対応'} ${count}件` : undefined}>
-          {label}
-          {count > 0 && <span className="admin-section-count" aria-hidden="true">{count}</span>}
-        </a>
-      })}
-    </nav>
+    <div className="admin-navigation-bar">
+      <nav className="admin-section-nav" aria-label="確認待ちの対応">
+        {adminInboxSections.map(item => {
+          const label = adminSectionLabels[item]
+          const count = item === 'appeals' ? data?.appealPendingCount ?? 0 : data?.pendingCounts?.[item] ?? 0
+          return <a key={item} className={`button ${item === section ? 'primary' : 'secondary'}`}
+            href={`#admin/${item}`} aria-current={item === section ? 'page' : undefined}
+            aria-label={count > 0 ? `${label}、${item === 'reports' ? 'ユーザー投稿の確認待ち' : item === 'appeals' ? '確認待ち' : '未対応'} ${count}件` : label}>
+            {item === 'claims' ? '権利侵害' : label}
+            {count > 0 && <span className="admin-section-count" aria-hidden="true">{count}</span>}
+          </a>
+        })}
+      </nav>
+      <details className="admin-other-menu" onKeyDown={event => {
+        if (event.key === 'Escape' && event.currentTarget.open) {
+          event.currentTarget.open = false
+          event.currentTarget.querySelector('summary')?.focus()
+        }
+      }}>
+        <summary className={`button ${adminOtherSections.some(item => item === section) ? 'primary' : 'secondary'}`}>
+          その他の管理 <ChevronRight size={15} aria-hidden />
+        </summary>
+        <nav className="admin-other-links" aria-label="その他の管理">
+          {adminOtherSections.map(item => <a key={item} href={`#admin/${item}`}
+            aria-current={item === section ? 'page' : undefined} onClick={event => {
+              const menu = event.currentTarget.closest('details')
+              if (menu) menu.open = false
+            }}>{adminSectionLabels[item]}</a>)}
+        </nav>
+      </details>
+    </div>
     <Notice text={action.message} />
     {!data && action.busy && <p className="fine" role="status">運用情報を読み込んでいます…</p>}
     {data && <>
@@ -1320,7 +1342,7 @@ export function AdminPanel({ section }: { section: AdminSection }) {
             </button>
           })}
         </div>
-        <p className="fine">数字は、確認待ちの投稿数です。</p>
+        <p className="fine">数字は、確認待ちの件数です。</p>
         {reportResult && <p className="fine" role="status">{reportResult}</p>}
         <div className="article-filters">
           <label>対応状態<select value={reportHandling} disabled={action.busy} onChange={event => {
@@ -1437,7 +1459,6 @@ export function AdminPanel({ section }: { section: AdminSection }) {
                   onChanged={message => {
                     setOpenReport(null)
                     setReportResult(message)
-                    setAppealRefresh(current => current + 1)
                     void action.run(async () => {
                       await load(offset, undefined, true)
                       reportHeading.current?.focus()
@@ -1448,7 +1469,9 @@ export function AdminPanel({ section }: { section: AdminSection }) {
           })}
         </div>
       </div>}
-      {section === 'reports' && reportQueue === 'member' && <AdminAppeals key={appealRefresh} />}
+      {section === 'appeals' && <AdminAppeals onPendingCount={appealPendingCount => {
+        setData(current => current && current.appealPendingCount !== appealPendingCount ? { ...current, appealPendingCount } : current)
+      }} />}
       {section === 'claims' && <div className="panel form admin-panel">
         <h2>権利侵害の申出</h2>
         {submissionFilter}
@@ -1579,7 +1602,7 @@ export function AdminPanel({ section }: { section: AdminSection }) {
           })}
         </div>
       </div>}
-      {(offset > 0 || data.next !== null) && <nav className="admin-pagination" aria-label={`${adminSectionLabels[section]}のページ送り`}>
+      {section !== 'appeals' && (offset > 0 || data.next !== null) && <nav className="admin-pagination" aria-label={`${adminSectionLabels[section]}のページ送り`}>
         <button type="button" className="button secondary" aria-label="前へ" title="前へ"
           disabled={action.busy || offset === 0} onClick={() => turnPage(Math.max(0, offset - adminPageSize))}>
           <ChevronLeft size={22} aria-hidden="true" />

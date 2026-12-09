@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { ChevronRight } from 'lucide-react'
+import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { api } from './client'
 import { reportReasons } from './content'
 
@@ -385,50 +385,179 @@ export function ReportModeration({ reportId, active, hasAuthor, available, hasVi
   </section>
 }
 
-type AdminAppeal = ModerationCase & { appeal_text: string; post_title: string | null; post_body: string | null }
+type AdminAppeal = ModerationCase & {
+  appeal_text: string; post_title: string | null; post_body: string | null; can_republish: number
+}
+type AppealHandling = 'open' | 'completed' | 'all'
+type AppealDecision = { result: 'accepted' | 'rejected'; explanation: string }
+type AdminAppealPage = CasePage<AdminAppeal> & { pendingCount: number }
 
-export function AdminAppeals() {
-  const [data, setData] = useState<CasePage<AdminAppeal>>()
-  const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState('')
-  async function load(offset = 0) {
-    const page = await api<CasePage<AdminAppeal>>(`admin/moderation/appeals?offset=${offset}`)
-    setData(previous => ({ ...page, items: offset ? [...previous?.items ?? [], ...page.items] : page.items }))
-  }
-  useEffect(() => { void load().catch(error => setMessage(error.message)) }, [])
-  function decide(event: FormEvent<HTMLFormElement>, id: string) {
-    event.preventDefault()
-    const data = new FormData(event.currentTarget)
-    setBusy(true)
-    void api(`admin/moderation/appeals/${id}`, 'POST', { result: data.get('result'), explanation: data.get('explanation') })
-      .then(() => load()).then(() => setMessage('再確認結果を保存し、本人に通知しました。'))
-      .catch(error => setMessage(error.message)).finally(() => setBusy(false))
-  }
-  return <section className="panel form admin-panel moderation-appeals">
-    <h2>異議申立て・再確認依頼</h2>
-    <p role="status">{message}</p>
-    {data && !data.items.length && <p className="admin-empty">確認待ちの申立てはありません。</p>}
-    <div className="admin-case-list">{data?.items.map(item => <details className="admin-case" key={item.id}>
-      <summary><ChevronRight size={17} aria-hidden /><span>{labels[item.state]} · {date(item.appealed_at!)}</span></summary>
-      <div className="admin-case-content">
-        <CaseFacts item={item} />
-        {item.post_title && <h3>{item.post_title}</h3>}
-        {item.post_body && <p className="admin-case-copy">{item.post_body}</p>}
-        <p className="admin-case-copy">本人の申立て：{item.appeal_text}</p>
-        <form className="form" onSubmit={event => decide(event, item.id)}>
-          <label>再確認の結果<select name="result" defaultValue="" required>
-            <option value="">選択してください</option>
-            <option value="accepted">{item.state === 'confirmed' ? '申立てを認め、アウトを取り消す' : '再確認依頼を認める'}</option>
-            <option value="rejected">申立てを退ける</option>
-          </select></label>
-          <label>本人に伝える理由<textarea name="explanation" required maxLength={1200} /></label>
-          <p className="fine">ここでは違反判定を見直します。ほかの通報や非表示の理由が残る場合は投稿を再公開しません。</p>
-          <button className="button secondary" disabled={busy}>再確認結果を確定する</button>
-        </form>
+const appealOutcome = { accepted: '申立てを認めた', rejected: '申立てを退けた' }
+const appealKind = (item: AdminAppeal) => item.confirmed_at === null ? '一時非表示の再確認依頼' : '違反判定への異議申立て'
+const appealsPageSize = 30
+
+function AppealDecisionForm({ item, busy, onSave }: {
+  item: AdminAppeal; busy: boolean; onSave: (decision: AppealDecision) => void
+}) {
+  const [decision, setDecision] = useState<AppealDecision | null>(null)
+  const [formError, setFormError] = useState('')
+  const reviewTitle = useRef<HTMLHeadingElement>(null)
+  useEffect(() => { if (decision) reviewTitle.current?.focus() }, [decision])
+  const confirmed = item.state === 'confirmed'
+  const activeRestriction = (item.restriction_until ?? 0) > Date.now()
+
+  return <section className="form appeal-decision" aria-label="今回の判断">
+    <div hidden={decision !== null}>
+      <form className="form" onSubmit={event => {
+        event.preventDefault()
+        const values = new FormData(event.currentTarget)
+        const result = values.get('result')
+        const explanation = String(values.get('explanation') ?? '').trim()
+        if (!explanation) { setFormError('本人に伝える理由を入力してください。'); return }
+        if (result !== 'accepted' && result !== 'rejected') return
+        setFormError('')
+        setDecision({ result, explanation })
+      }}>
+        <h4>今回の判断</h4>
+        <label>再確認の結果<select name="result" aria-label="再確認の結果" defaultValue="" required disabled={busy}>
+          <option value="">選択してください</option>
+          <option value="accepted">{confirmed ? '申立てを認め、違反を取り消す' : '再確認依頼を認める'}</option>
+          <option value="rejected">申立てを退ける</option>
+        </select></label>
+        <label>本人に伝える理由<textarea name="explanation" required maxLength={1200} disabled={busy} /></label>
+        {formError && <p role="alert">{formError}</p>}
+        <button className="button secondary" disabled={busy}>判断内容を確認する</button>
+      </form>
+    </div>
+    {decision && <div className="admin-case-review form moderation-confirmation">
+      <div className="moderation-confirmation-heading">
+        <h3 ref={reviewTitle} tabIndex={-1}>再確認結果の確認</h3>
+        <button className="text-link moderation-confirmation-back" type="button" disabled={busy}
+          onClick={() => setDecision(null)}>判断に戻る</button>
       </div>
-    </details>)}</div>
-    {data?.next != null && <button className="button secondary" disabled={busy} onClick={() => {
-      void load(data.next!).catch(error => setMessage(error.message))
-    }}>もっと見る</button>}
+      <p>{decision.result === 'accepted' ? '申立てを認めて、本人に通知します。' : '申立てを退けて、本人に理由を通知します。'}</p>
+      {decision.result === 'accepted' && confirmed && <>
+        <p>違反1件を取り消します。{activeRestriction ? 'この違反に紐づく投稿制限も解除します。' : ''}</p>
+        <p>{item.can_republish ? '投稿を再公開します。' : '投稿の公開状態は変わりません。'}</p>
+      </>}
+      {decision.result === 'accepted' && !confirmed && <p className="fine">この操作では、通報の対応状態や投稿の公開状態は変わりません。</p>}
+      <p className="admin-case-copy"><strong>本人に伝える理由：</strong>{decision.explanation}</p>
+      <div className="moderation-confirmation-submit">
+        <button className="button primary" type="button" disabled={busy} onClick={() => onSave(decision)}>
+          {busy ? '保存中…' : 'この内容で確定'}
+        </button>
+      </div>
+    </div>}
+  </section>
+}
+
+export function AdminAppeals({ onPendingCount }: { onPendingCount: (count: number) => void }) {
+  const [data, setData] = useState<AdminAppealPage>()
+  const [offset, setOffset] = useState(0)
+  const [handling, setHandling] = useState<AppealHandling>('open')
+  const [openId, setOpenId] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const heading = useRef<HTMLHeadingElement>(null)
+
+  async function load(page: number, filter: AppealHandling, retreatIfEmpty = false): Promise<void> {
+    const result = await api<AdminAppealPage>(`admin/moderation/appeals?handling=${filter}&offset=${page}`)
+    if (retreatIfEmpty && page > 0 && !result.items.length) return load(Math.max(0, page - appealsPageSize), filter, true)
+    setData(result)
+    setOffset(page)
+    onPendingCount(result.pendingCount)
+  }
+  async function run(operation: () => Promise<unknown>) {
+    setBusy(true)
+    setError('')
+    try { await operation() }
+    catch (error) { setError((error as Error).message) }
+    finally { setBusy(false) }
+  }
+  useEffect(() => { void run(() => load(0, 'open')) }, [])
+  function save(id: string, decision: AppealDecision) {
+    setMessage('')
+    void run(async () => {
+      await api(`admin/moderation/appeals/${id}`, 'POST', decision)
+      setOpenId(null)
+      setMessage('再確認結果を保存し、本人に通知しました。')
+      await load(offset, handling, true)
+      heading.current?.focus()
+    })
+  }
+  function go(page: number) {
+    setOpenId(null)
+    void run(async () => { await load(page, handling); heading.current?.focus() })
+  }
+
+  return <section className="panel form admin-panel moderation-appeals" aria-label="異議申立て・再確認依頼の一覧">
+    <h2 ref={heading} tabIndex={-1}>異議申立て・再確認依頼</h2>
+    <div className="article-filters">
+      <label>対応状態<select aria-label="異議申立ての対応状態" value={handling} disabled={busy} onChange={event => {
+        const filter = event.currentTarget.value as AppealHandling
+        setHandling(filter)
+        setOpenId(null)
+        setOffset(0)
+        setData(undefined)
+        setMessage('')
+        void run(() => load(0, filter))
+      }}>
+        <option value="open">確認待ち</option>
+        <option value="completed">対応済み</option>
+        <option value="all">すべて</option>
+      </select></label>
+    </div>
+    {message && <p className="fine" role="status">{message}</p>}
+    {error && <div className="form"><p role="alert">{error}</p>
+      <button className="button secondary" type="button" disabled={busy} onClick={() => go(offset)}>一覧を読み直す</button>
+    </div>}
+    {!data && busy && <p className="fine" role="status">申立てを読み込んでいます…</p>}
+    {data && !data.items.length && <p className="admin-empty">{handling === 'open'
+      ? '確認待ちの申立てはありません。' : handling === 'completed' ? '対応済みの申立てはありません。' : '申立てはありません。'}</p>}
+    {data && data.items.length > 0 && <div className="admin-case-list">
+      {data.items.map(item => {
+        const open = openId === item.id
+        const completed = item.appeal_resolved_at !== null
+        const timestamp = item.appeal_resolved_at ?? item.appealed_at!
+        return <details className="admin-case" key={item.id} open={open}>
+          <summary onClick={event => { event.preventDefault(); if (!busy) { setOpenId(open ? null : item.id); setMessage(''); setError('') } }}>
+            <ChevronRight size={17} aria-hidden />
+            <span className="admin-case-heading">
+              <strong>{item.post_title || (item.post_deleted ? '削除済みの投稿' : 'タイトルのない投稿')}</strong>
+              <span className="admin-case-badges">
+                <span className="admin-badge" data-status={completed ? 'held' : 'queued'}>
+                  {completed ? (item.appeal_result ? appealOutcome[item.appeal_result] : '対応済み') : '確認待ち'}
+                </span>
+                <span className="admin-case-subtitle">{appealKind(item)}</span>
+              </span>
+            </span>
+            <time dateTime={new Date(timestamp).toISOString()}>{completed ? '対応' : '受付'} · {date(timestamp)}</time>
+          </summary>
+          {open && <div className="admin-case-content">
+            <div className="admin-field"><span className="admin-case-label">本人の申立て</span>
+              <p className="admin-case-copy">{item.appeal_text}</p>
+            </div>
+            <details className="appeal-original">
+              <summary>対象の投稿と元の判断</summary>
+              <div className="form">
+                <CaseFacts item={{ ...item, appeal_explanation: null, revocation_reason: null }} />
+                {item.post_body && <p className="admin-case-copy">{item.post_body}</p>}
+              </div>
+            </details>
+            {completed ? <div className="admin-field"><span className="admin-case-label">本人に伝えた回答</span>
+              <p className="admin-case-copy">{item.appeal_explanation || '理由の記録はありません。'}</p>
+            </div> : <AppealDecisionForm item={item} busy={busy} onSave={decision => save(item.id, decision)} />}
+          </div>}
+        </details>
+      })}
+    </div>}
+    {data && (offset > 0 || data.next !== null) && <nav className="admin-pagination" aria-label="異議申立てのページ送り">
+      <button type="button" className="button secondary" aria-label="前へ" disabled={busy || offset === 0}
+        onClick={() => go(Math.max(0, offset - appealsPageSize))}><ChevronLeft size={22} aria-hidden /></button>
+      <span className="admin-pagination-page" role="status">{Math.floor(offset / appealsPageSize) + 1}ページ目</span>
+      <button type="button" className="button secondary" aria-label="次へ" disabled={busy || data.next === null}
+        onClick={() => { if (data.next !== null) go(data.next) }}><ChevronRight size={22} aria-hidden /></button>
+    </nav>}
   </section>
 }

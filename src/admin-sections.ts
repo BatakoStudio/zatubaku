@@ -1,9 +1,10 @@
-export const adminSections = ['content', 'reports', 'claims', 'inquiries', 'accounts', 'settings'] as const
+export const adminSections = ['content', 'reports', 'appeals', 'claims', 'inquiries', 'accounts', 'settings'] as const
 export type AdminSection = typeof adminSections[number]
 
 export const adminSectionLabels: Record<AdminSection, string> = {
   content: 'コンテンツ',
   reports: '通報',
+  appeals: '異議申立て',
   claims: '権利侵害の申出',
   inquiries: 'お問い合わせ',
   accounts: 'アカウント',

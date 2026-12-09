@@ -1192,6 +1192,25 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     assert.equal(reopened.pendingCounts.claims, expectedCounts.claims)
     assert.equal((await call('admin', reopen)).status, 404)
     assert.equal((await call('admin?section=invalid', { cookie: staff })).status, 400)
+    const appealsSection = await call('admin?section=appeals', { cookie: staff })
+    assert.equal(appealsSection.status, 200)
+    const appealsNavigation = await appealsSection.json()
+    assert.equal(appealsNavigation.appealPendingCount, after.appealPendingCount)
+    assert.deepEqual(appealsNavigation.reports, [])
+    assert.equal(appealsNavigation.next, null)
+    const appealPath = 'admin/moderation/appeals'
+    const openAppeals = await (await call(appealPath, { cookie: staff })).json()
+    const closedAppeals = await (await call(appealPath + '?handling=completed', { cookie: staff })).json()
+    const allAppeals = await (await call(appealPath + '?handling=all', { cookie: staff })).json()
+    assert.ok(openAppeals.items.length && openAppeals.items.every(row => row.appeal_resolved_at === null))
+    assert.ok(closedAppeals.items.length >= 2 && closedAppeals.items.every(row => row.appeal_resolved_at !== null))
+    assert.deepEqual(closedAppeals.items.map(row => row.appeal_resolved_at),
+      closedAppeals.items.map(row => row.appeal_resolved_at).sort((a, b) => b - a))
+    assert.deepEqual(allAppeals.items.map(row => row.id), [...openAppeals.items, ...closedAppeals.items].map(row => row.id))
+    assert.equal(openAppeals.pendingCount, closedAppeals.pendingCount)
+    assert.equal(after.appealPendingCount, openAppeals.pendingCount)
+    assert.equal((await call(appealPath + '?handling=invalid', { cookie: staff })).status, 400)
+
     const samplePost = n => `4beac1b2-3b73-4e16-a3de-${String(410000 + n).padStart(12, '0')}`
     const scenarios = await (await call('admin?section=reports&reportHandling=reviewed', { cookie: staff })).json()
     for (const n of [4, 5, 12, 13]) {
@@ -1309,6 +1328,8 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     const queue = await (await call('admin/moderation/appeals', { cookie: staff })).json()
     assert.equal(queue.items.find(item => item.id === first.id)?.appeal_text, '判断の再確認をお願いします。')
     assert.ok(queue.items.some(item => item.id === 'db020000000000000000000000000007'))
+    assert.deepEqual(queue.items.map(row => row.appealed_at), queue.items.map(row => row.appealed_at).sort((a, b) => a - b))
+
     assert.equal((await ownerCases())[0].appeal_text, undefined)
     const resolveAppeal = await call(`admin/moderation/appeals/${first.id}`, {
       method: 'POST', cookie: staff, body: { result: 'accepted', explanation: '判断を取り消しました。' },
@@ -1324,7 +1345,13 @@ test('the built Worker enforces access, moderation visibility, and contact form 
     assert.ok(await DB.prepare('SELECT ended_at FROM moderation_posting_restrictions WHERE case_id = ?').bind(first.id).first('ended_at'))
     assert.equal((await submit()).status, 201)
     assert.equal((await (await call(history, { cookie: staff })).json()).counts.recent, 0)
-    assert.ok(!(await (await call('admin/moderation/appeals', { cookie: staff })).json()).items.some(item => item.id === first.id))
+    const remaining = await (await call('admin/moderation/appeals', { cookie: staff })).json()
+    assert.ok(!remaining.items.some(item => item.id === first.id))
+    assert.equal(remaining.pendingCount, queue.pendingCount - 1)
+    const reviewedAppeal = await (await call('admin/moderation/appeals?handling=completed', { cookie: staff })).json()
+    assert.equal(reviewedAppeal.items[0].id, first.id)
+    assert.equal(reviewedAppeal.items[0].appeal_explanation, '判断を取り消しました。')
+
 
     const timedPost = crypto.randomUUID()
     await DB.prepare(`INSERT INTO posts (id, author_id, kind, status, title, body, category, tags, source, fingerprint, reviewed_version, created_at, updated_at)
